@@ -1,4 +1,4 @@
-﻿let initializeApp;
+let initializeApp;
 let getFirestore;
 let collection;
 let addDoc;
@@ -343,7 +343,7 @@ function startSyncInterval() {
     await syncUsers({ silent: true });
     if (state.user?.role === "pro") await syncRequests();
     render();
-  }, 10000);
+  }, 150000);
 }
 
 async function syncThenRender() {
