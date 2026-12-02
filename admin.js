@@ -1,313 +1,786 @@
-let initializeApp;
-let getFirestore;
-let collection;
-let addDoc;
-let deleteDoc;
-let doc;
-let getDocs;
-let query;
-let updateDoc;
-let where;
-let serverTimestamp;
-let setDoc;
-let getAuth;
-let signInAnonymously;
-let getDoc;
-
-const firebaseConfig = {
-  apiKey: "AIzaSyDEf4NV_vg8GYX0IhvdNouT4PR2orhD3So",
-  authDomain: "mallem-6b76d.firebaseapp.com",
-  projectId: "mallem-6b76d",
-  storageBucket: "mallem-6b76d.firebasestorage.app",
-  messagingSenderId: "13653837388",
-  appId: "1:13653837388:web:ad0cb8ef7e64b5140696e9",
-  measurementId: "G-3G72T2Z3Y4"
-};
-
-
-const USERS_COLLECTION = "users";
-const BLACKLIST_COLLECTION = "blacklist";
-const ADMIN_COLLECTION = "Admin";
-const ADMIN_DOC_ID = "admin_credentials";
+/*
+ * Maallem administration console.
+ *
+ * Security model:
+ *   - Administrators sign in with Firebase Authentication (email/password).
+ *   - Admin rights come from either a custom claim `admin === true` or a
+ *     document at `admins/{uid}`, provisioned only from the Firebase Console
+ *     or the Admin SDK.
+ *   - There are no client-side passwords, hashes, bootstrap keys or
+ *     localStorage sessions in this file.
+ *
+ * Existing administrator workflows are preserved: verification, blocking,
+ * restoring, ratings, profile photos, work photos and login settings.
+ */
 
 let db = null;
 let auth = null;
 let firebaseReady = false;
 let firebaseLoading = null;
+let fb = null;
+let authFb = null;
+let initialAuthPromise = null;
+let authListenerBound = false;
+
+const firebaseConfig = window.MALLEM_FIREBASE_CONFIG;
+const USERS_COLLECTION = "users";
+const REQUESTS_COLLECTION = "requests";
+const BLACKLIST_COLLECTION = "blacklist";
+const ADMINS_COLLECTION = "admins";
+// Public, non-sensitive initialization marker. It never grants access; it only
+// selects between the first-run instructions and the normal login screen.
+const ADMIN_SETUP_COLLECTION = "adminConfig";
+const ADMIN_SETUP_DOC_ID = "adminSetup";
 
 const state = {
-  authed: isAdminSessionValid(),
+  booting: true,
+  authed: false,
+  admin: null,
+  setupRequired: false,
+  setupStateKnown: false,
   view: "dashboard",
   users: [],
   blacklist: [],
   search: "",
   modalUser: null,
   busy: false,
-  needsSetup: false,
-  setupNew: false
+  authError: "",
+  maintenance: null
 };
 
 const app = document.querySelector("#admin-app");
 const toastEl = document.querySelector("#toast");
 
-document.addEventListener("click", (event) => {
-  const action = event.target.closest("[data-action]");
-  if (!action) return;
-  const id = action.dataset.id;
-  const value = action.dataset.value;
-  const actions = {
-    login: () => login(),
-    logout: () => logout(),
-    view: () => { state.view = action.dataset.value; render(); },
-    refresh: () => loadData(),
-    approve: () => setVerification(id, true),
-    reject: () => setVerification(id, false),
-    revoke: () => setVerification(id, false),
-    remove: () => removeUser(id),
-    restore: () => restoreUser(id),
-    showUser: () => showUserModal(id),
-    closeModal: () => { state.modalUser = null; render(); },
-    closeRatingModal: () => document.getElementById("rating-modal")?.remove(),
-    rateUser: () => rateUser(id),
-    setRating: () => setRating(id, value),
-    toggleSidebar: () => document.getElementById("admin-sidebar")?.classList.toggle("open"),
-    setPhoto: () => { const input = document.querySelector(`.photo-url-input[data-id="${id}"]`); const url = input?.value?.trim(); if (url) setPhoto(id, url); },
-    removePhoto: () => setPhoto(id, ""),
-    addWorkPhoto: () => { const input = document.querySelector(`.workphoto-input[data-id="${id}"]`); const url = input?.value?.trim(); if (url) { addWorkPhoto(id, url); input.value = ""; } },
-    removeWorkPhoto: () => removeWorkPhoto(id, parseInt(value, 10)),
-    saveSettings: () => saveSettings(),
-    setupAdmin: () => setupAdmin(),
-    bootstrap: () => bootstrap(),
-  };
-  const result = actions[action.dataset.action]?.();
-  if (result?.catch) result.catch(error => showError("فشلت العملية.", error));
-});
+/* --------------------------------------------------------------------------
+   Small helpers
+   -------------------------------------------------------------------------- */
+const ICONS = {
+  dashboard: '<rect x="3" y="3" width="7" height="7" rx="1.5"></rect><rect x="14" y="3" width="7" height="7" rx="1.5"></rect><rect x="3" y="14" width="7" height="7" rx="1.5"></rect><rect x="14" y="14" width="7" height="7" rx="1.5"></rect>',
+  users: '<circle cx="9" cy="8" r="3.5"></circle><path d="M2.5 20a6.5 6.5 0 0 1 13 0"></path><path d="M16 5a3.2 3.2 0 0 1 0 6.2M17.5 14.5A5.5 5.5 0 0 1 21.5 20"></path>',
+  user: '<circle cx="12" cy="8" r="4"></circle><path d="M4 21a8 8 0 0 1 16 0"></path>',
+  clock: '<circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path>',
+  check: '<path d="m4 12 5 5L20 6"></path>',
+  shield: '<path d="M12 3 5 6v5c0 4.5 3 8 7 10 4-2 7-5.5 7-10V6Z"></path><path d="m9 12 2 2 4-4"></path>',
+  ban: '<circle cx="12" cy="12" r="9"></circle><path d="m5.6 5.6 12.8 12.8"></path>',
+  image: '<rect x="3" y="4" width="18" height="16" rx="2"></rect><circle cx="9" cy="10" r="2"></circle><path d="m21 16-5-5L5 20"></path>',
+  gallery: '<rect x="3" y="5" width="13" height="10" rx="2"></rect><path d="m3 12 4-3 4 4 3-2 2 2"></path><rect x="16" y="9" width="5" height="10" rx="1.5"></rect>',
+  wrench: '<path d="M14.5 6.5a4.5 4.5 0 0 0-6 5.8L3 18l3 3 5.7-5.5a4.5 4.5 0 0 0 5.8-6l-2.8 2.8-3-3Z"></path>',
+  settings: '<circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"></path>',
+  refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7"></path><path d="M20 4v7h-7"></path>',
+  logout: '<path d="M10 4H5v16h5"></path><path d="M14 8l4 4-4 4M8 12h10"></path>',
+  menu: '<path d="M4 6h16M4 12h16M4 18h16"></path>',
+  close: '<path d="m6 6 12 12M18 6 6 18"></path>',
+  external: '<path d="M14 4h6v6"></path><path d="M20 4 10 14"></path><path d="M18 13v6H5V6h6"></path>',
+  search: '<circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path>',
+  star: '<path d="m12 3 2.7 5.5 6 .9-4.3 4.2 1 6-5.4-2.8-5.4 2.8 1-6-4.3-4.2 6-.9Z"></path>',
+  tools: '<path d="M14.5 6.5a4.5 4.5 0 0 0-6 5.8L3 18l3 3 5.7-5.5a4.5 4.5 0 0 0 5.8-6l-2.8 2.8-3-3Z"></path>',
+  database: '<ellipse cx="12" cy="5" rx="8" ry="3"></ellipse><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5"></path><path d="M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"></path>',
+  phone: '<path d="M6.6 3h3l1.5 4-2 1.4a15 15 0 0 0 6.5 6.5l1.4-2 4 1.5v3A2.6 2.6 0 0 1 18.4 20 15.4 15.4 0 0 1 4 5.6 2.6 2.6 0 0 1 6.6 3Z"></path>'
+};
 
-document.addEventListener("input", (event) => {
-  if (event.target.name === "search") {
-    state.search = event.target.value;
-    render();
-  }
-});
-
-document.addEventListener("submit", (event) => event.preventDefault());
-
-init();
-
-async function init() {
-  render();
-  if (await initFirebase()) {
-    await ensureAdminDoc();
-    if (state.authed) await loadData();
-  }
+function icon(name, className = "") {
+  const path = ICONS[name] || "";
+  return `<svg class="${className}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${path}</svg>`;
 }
 
-async function ensureAdminDoc() {
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function esc(value) {
+  return escapeHtml(value);
+}
+
+function safeImageUrl(value) {
+  const raw = String(value || "").trim();
+  if (!raw || raw.length > 2000) return "";
   try {
-    const snap = await getDoc(doc(db, ADMIN_COLLECTION, ADMIN_DOC_ID));
-    if (!snap.exists()) {
-      state.needsSetup = true;
-      render();
-    }
-  } catch (error) {
-    console.warn("تعذر التحقق من مستند المدير في Firebase.", error);
+    const parsed = new URL(raw, window.location.href);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    if (!parsed.hostname) return "";
+    return parsed.href;
+  } catch {
+    return "";
   }
 }
 
+function displayName(user) {
+  return user?.fullName || user?.username || "بدون اسم";
+}
+
+function normalizeUser(user) {
+  if (!user || typeof user !== "object") return null;
+  return {
+    ...user,
+    role: user.role === "pro" ? "pro" : user.role === "client" ? "client" : user.role || "",
+    username: user.username || "",
+    usernameLower: user.usernameLower || String(user.username || "").trim().toLowerCase(),
+    fullName: user.fullName || user.name || "",
+    status: user.status || "active",
+    verified: Boolean(user.verified),
+    hasDiploma: Boolean(user.hasDiploma),
+    verificationStatus: user.verificationStatus || (user.verified ? "verified" : user.hasDiploma ? "pending" : "none"),
+    photoURL: safeImageUrl(user.photoURL),
+    workPhotos: Array.isArray(user.workPhotos) ? user.workPhotos.map(safeImageUrl).filter(Boolean) : []
+  };
+}
+
+function proUsers() {
+  return state.users.filter(user => user.role === "pro");
+}
+
+function clientUsers() {
+  return state.users.filter(user => user.role === "client");
+}
+
+function sortNewest(a, b) {
+  return new Date(b.createdAt || 0) - new Date(a.createdAt || 0);
+}
+
+function formatDate(value) {
+  if (!value) return "—";
+  const date = value?.toDate ? value.toDate() : new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString("ar-MA", { dateStyle: "medium", timeStyle: "short" });
+}
+
+function telHref(phone) {
+  const digits = String(phone || "").replace(/[^\d+]/g, "");
+  return digits ? `tel:${digits}` : "";
+}
+
+function whatsappHref(phone) {
+  const digits = String(phone || "").replace(/\D/g, "").replace(/^0/, "212");
+  return digits ? `https://wa.me/${digits}` : "";
+}
+
+function adminEmailFromLogin(value) {
+  const raw = String(value || "").trim().toLowerCase();
+  if (!raw) return "";
+  return raw.includes("@") ? raw : `${raw}@mallem.com`;
+}
+
+function statusBadge(user) {
+  if (user.status === "blocked" || user.reason) return `<span class="badge danger">محظور</span>`;
+  if (user.verified) return `<span class="badge">معتمد</span>`;
+  if (user.verificationStatus === "pending") return `<span class="badge warn">قيد المراجعة</span>`;
+  if (user.verificationStatus === "rejected") return `<span class="badge danger">مرفوض</span>`;
+  return `<span class="trad-badge">تقليدي</span>`;
+}
+
+function firebaseMessage(error) {
+  const code = error?.code || "";
+  if (code === "permission-denied") {
+    return "رفضت Firestore العملية. تأكد من نشر قواعد الأمان ومن أن حسابك مدير معتمد.";
+  }
+  if (code === "unavailable" || code === "network-request-failed") {
+    return "تعذر الاتصال بخدمة Firebase. تحقق من الإنترنت وحاول مرة أخرى.";
+  }
+  if (code === "failed-precondition") {
+    return "تحتاج العملية إلى فهرس Firestore أو إعداد إضافي. راجع إعدادات المشروع.";
+  }
+  if (code === "auth/invalid-credential" || code === "auth/wrong-password" || code === "auth/user-not-found") {
+    return "بيانات الدخول غير صحيحة.";
+  }
+  if (code === "auth/invalid-email") return "البريد الإلكتروني غير صالح.";
+  if (code === "auth/too-many-requests") return "محاولات كثيرة. حاول بعد قليل.";
+  if (code === "auth/requires-recent-login") return "أعد تسجيل الدخول ثم حاول مرة أخرى.";
+  if (code === "auth/weak-password") return "كلمة المرور ضعيفة. استعمل 8 أحرف على الأقل.";
+  if (code === "auth/email-already-in-use") return "هذا البريد مستخدم بالفعل.";
+  if (code === "auth/operation-not-allowed") return "تسجيل الدخول بالبريد غير مفعّل في Firebase Authentication.";
+  return "تعذر إتمام العملية. حاول مرة أخرى.";
+}
+
+function toast(message) {
+  if (!toastEl) return;
+  toastEl.textContent = message;
+  toastEl.classList.add("show");
+  clearTimeout(toastEl.timer);
+  toastEl.timer = setTimeout(() => toastEl.classList.remove("show"), 6000);
+}
+
+function fail(message) {
+  toast(message);
+  return false;
+}
+
+function showError(prefix, error) {
+  console.error(prefix, error);
+  toast(`${prefix} ${firebaseMessage(error)}`);
+  return false;
+}
+
+/* --------------------------------------------------------------------------
+   Firebase bootstrap and administrator authentication
+   -------------------------------------------------------------------------- */
 async function initFirebase() {
   if (firebaseReady) return true;
   if (firebaseLoading) return firebaseLoading;
+
   firebaseLoading = (async () => {
     try {
+      if (!firebaseConfig) throw new Error("Firebase configuration is missing.");
       const [appModule, firestoreModule, authModule] = await Promise.all([
         import("https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js"),
         import("https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js"),
         import("https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js")
       ]);
-      ({ initializeApp } = appModule);
-      ({ getFirestore, collection, addDoc, deleteDoc, doc, getDocs, getDoc, query, updateDoc, where, serverTimestamp, setDoc } = firestoreModule);
-      ({ getAuth, signInAnonymously } = authModule);
-      const firebaseApp = initializeApp(firebaseConfig);
-      db = getFirestore(firebaseApp);
-      auth = getAuth(firebaseApp);
-      if (!auth.currentUser) {
-        await signInAnonymously(auth).catch((error) => {
-          console.warn("Anonymous Firebase Auth is not available; Firestore rules must allow admin reads/writes from this app or they will be rejected.", error);
-        });
-      }
+      fb = firestoreModule;
+      authFb = authModule;
+      const firebaseApp = appModule.initializeApp(firebaseConfig);
+      db = firestoreModule.getFirestore(firebaseApp);
+      auth = authModule.getAuth(firebaseApp);
       firebaseReady = true;
       return true;
     } catch (error) {
       firebaseLoading = null;
-      return showError("تعذر الاتصال بـ Firebase.", error);
+      console.error("Firebase initialization failed.", error);
+      return false;
     }
   })();
+
   return firebaseLoading;
 }
 
+function waitForInitialAuth() {
+  if (initialAuthPromise) return initialAuthPromise;
+  if (!auth || !authFb) return Promise.resolve(null);
+
+  initialAuthPromise = new Promise((resolve) => {
+    let settled = false;
+    if (!authListenerBound) {
+      authListenerBound = true;
+      authFb.onAuthStateChanged(auth, (user) => {
+        if (!settled) {
+          settled = true;
+          resolve(user);
+          return;
+        }
+        if (!user) handleAuthSignedOut();
+      });
+    } else {
+      settled = true;
+      resolve(auth.currentUser);
+    }
+  });
+
+  return initialAuthPromise;
+}
+
+async function verifyAdmin(user) {
+  if (!user) return false;
+  try {
+    const token = await user.getIdTokenResult(true);
+    if (token.claims?.admin === true) return true;
+  } catch (error) {
+    console.warn("Could not read the admin custom claim.", error);
+  }
+  try {
+    const snapshot = await fb.getDoc(fb.doc(db, ADMINS_COLLECTION, user.uid));
+    return snapshot.exists();
+  } catch (error) {
+    console.warn("Could not verify the administrator document.", error);
+    return false;
+  }
+}
+
+async function loadBootstrapStatus() {
+  if (!db) {
+    state.setupRequired = false;
+    state.setupStateKnown = false;
+    return false;
+  }
+  try {
+    const snapshot = await fb.getDoc(
+      fb.doc(db, ADMIN_SETUP_COLLECTION, ADMIN_SETUP_DOC_ID)
+    );
+    state.setupRequired = !(snapshot.exists() && snapshot.data()?.configured === true);
+    state.setupStateKnown = true;
+    return true;
+  } catch (error) {
+    // A missing rules deployment, offline state or denied read must not hide
+    // the normal login screen. The setup instructions remain reachable from it.
+    console.warn("Could not read the administrator setup marker.", error);
+    state.setupRequired = false;
+    state.setupStateKnown = false;
+    return false;
+  }
+}
+
+async function markAdminSetupConfigured() {
+  if (!db || !state.authed) return false;
+  try {
+    await fb.setDoc(
+      fb.doc(db, ADMIN_SETUP_COLLECTION, ADMIN_SETUP_DOC_ID),
+      {
+        configured: true,
+        configuredAt: fb.serverTimestamp(),
+        version: 1
+      },
+      { merge: true }
+    );
+    state.setupRequired = false;
+    state.setupStateKnown = true;
+    return true;
+  } catch (error) {
+    console.warn("Could not write the administrator setup marker.", error);
+    return false;
+  }
+}
+
+async function enterAdmin(user) {
+  if (!user) return false;
+  const allowed = await verifyAdmin(user);
+  if (!allowed) {
+    await authFb.signOut(auth).catch(() => {});
+    resetAdmin("هذا الحساب لا يملك صلاحية الإدارة. راجع SECURITY-DEPLOYMENT.md لإضافة المدير بأمان.");
+    return false;
+  }
+
+  state.admin = { uid: user.uid, email: user.email || "" };
+  state.authed = true;
+  state.booting = false;
+  state.authError = "";
+  state.setupRequired = false;
+  state.setupStateKnown = true;
+  state.view = "dashboard";
+  render();
+
+  // Best effort: if the marker is missing, record that an administrator has
+  // completed provisioning. This is admin-only in firestore.rules and never
+  // affects authorization. A failure must not block a verified admin.
+  await markAdminSetupConfigured();
+
+  const loaded = await loadData();
+  if (loaded) toast("تم تسجيل الدخول إلى لوحة الإدارة.");
+  return true;
+}
+
+function resetAdmin(authError = "") {
+  state.authed = false;
+  state.admin = null;
+  state.users = [];
+  state.blacklist = [];
+  state.modalUser = null;
+  state.maintenance = null;
+  state.busy = false;
+  state.booting = false;
+  state.authError = authError;
+  render();
+}
+
+function handleAuthSignedOut() {
+  resetAdmin("");
+}
+
+async function login() {
+  if (state.busy) return false;
+  const form = document.querySelector("#admin-login");
+  const loginValue = form?.querySelector("input[name='login']")?.value.trim() || "";
+  const password = form?.querySelector("input[name='password']")?.value || "";
+  if (!loginValue || !password) return fail("أدخل البريد الإلكتروني أو اسم المستخدم وكلمة المرور.");
+
+  if (!(await initFirebase())) {
+    state.authError = "تعذر الاتصال بخدمة Firebase. تحقق من الإنترنت أو من إعدادات المشروع.";
+    render();
+    return false;
+  }
+
+  state.busy = true;
+  state.authError = "";
+  render();
+  try {
+    const credential = await authFb.signInWithEmailAndPassword(
+      auth,
+      adminEmailFromLogin(loginValue),
+      password
+    );
+    return await enterAdmin(credential.user);
+  } catch (error) {
+    state.authError = firebaseMessage(error);
+    showError("تعذر تسجيل الدخول.", error);
+    return false;
+  } finally {
+    state.busy = false;
+    if (!state.authed) render();
+  }
+}
+
+async function logout() {
+  state.busy = true;
+  try {
+    if (authFb && auth) await authFb.signOut(auth);
+  } catch (error) {
+    console.warn("Firebase sign out failed.", error);
+  } finally {
+    state.busy = false;
+    resetAdmin("");
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Data loading
+   -------------------------------------------------------------------------- */
+async function init() {
+  render();
+  const available = await initFirebase();
+  if (!available) {
+    state.booting = false;
+    state.authError = "تعذر تحميل Firebase. تحقق من الاتصال ومن إعدادات المشروع.";
+    render();
+    return;
+  }
+
+  const firebaseUser = await waitForInitialAuth();
+  if (firebaseUser) {
+    state.booting = true;
+    render();
+    await enterAdmin(firebaseUser);
+    return;
+  }
+
+  await loadBootstrapStatus();
+  state.booting = false;
+  render();
+}
+
 async function loadData() {
-  if (!(await initFirebase())) return false;
+  if (!state.authed || !db) return false;
   try {
     const [usersSnapshot, blacklistSnapshot] = await Promise.all([
-      getDocs(collection(db, USERS_COLLECTION)),
-      getDocs(collection(db, BLACKLIST_COLLECTION))
+      fb.getDocs(fb.collection(db, USERS_COLLECTION)),
+      fb.getDocs(fb.collection(db, BLACKLIST_COLLECTION))
     ]);
+
     state.users = usersSnapshot.docs
       .map(item => normalizeUser({ ...item.data(), docId: item.id, id: item.data().id || item.id }))
-      .filter(user => user.role === "pro");
+      .filter(Boolean)
+      .sort(sortNewest);
+
     state.blacklist = blacklistSnapshot.docs
-      .map(item => ({ ...item.data(), docId: item.id, id: item.data().id || item.id }));
+      .map(item => ({
+        ...item.data(),
+        docId: item.id,
+        id: item.data().id || item.id,
+        reason: item.data().reason || "",
+        blacklistedAt: item.data().blacklistedAt || item.data().createdAt || ""
+      }))
+      .sort((a, b) => new Date(b.blacklistedAt || 0) - new Date(a.blacklistedAt || 0));
+
     render();
     return true;
   } catch (error) {
-    return showError("تعذرت قراءة بيانات الإدارة من Firebase.", error);
+    return showError("تعذر قراءة بيانات الإدارة من Firebase.", error);
   }
 }
 
+/* --------------------------------------------------------------------------
+   Rendering: authentication, shell and views
+   -------------------------------------------------------------------------- */
 function render() {
-  const el = document.getElementById("modal");
-  if (el) el.remove();
-  const rm = document.getElementById("rating-modal");
-  if (rm) rm.remove();
-  app.innerHTML = state.authed ? adminShell() : loginScreen();
-  if (state.modalUser) renderModal();
+  if (!app) return;
+  document.getElementById("modal")?.remove();
+  document.getElementById("rating-modal")?.remove();
+
+  if (state.booting) {
+    app.innerHTML = bootScreen();
+    return;
+  }
+
+  if (!state.authed) {
+    app.innerHTML = state.setupStateKnown && state.setupRequired ? setupScreen() : loginScreen();
+    return;
+  }
+
+  app.innerHTML = adminShell();
+  if (state.modalUser) renderUserModal();
+}
+
+function bootScreen() {
+  return `<main class="admin-login">
+    <section class="admin-login-card panel boot-card">
+      <img src="icon.png" alt="معلم" class="login-logo">
+      <span class="boot-spinner" aria-hidden="true"></span>
+      <p class="muted">جارٍ التحقق من جلسة الإدارة…</p>
+    </section>
+  </main>`;
 }
 
 function loginScreen() {
-  if (state.setupNew) {
-    return `
-      <main class="login">
-        <form id="admin-setup" class="login-card">
-          <img src="icon.png" alt="Mallem" class="logo" onerror="this.style.display='none'">
-          <h1>إنشاء حساب المدير</h1>
-          <p class="muted">تم التحقق من مفتاح التفعيل. قم بإنشاء حساب المدير الآن.</p>
-          <div class="field"><label>اسم المستخدم الجديد</label><input name="username" autocomplete="username" required></div>
-          <div class="field"><label>كلمة المرور الجديدة</label><input name="password" type="password" autocomplete="new-password" required></div>
-          <div class="field"><label>تأكيد كلمة المرور</label><input name="confirm" type="password" required></div>
-          <button class="btn primary" type="button" data-action="setupAdmin">حفظ</button>
-          <a class="btn ghost" href="main.html">الرجوع للتطبيق</a>
-        </form>
-      </main>`;
-  }
-  if (state.needsSetup) {
-    return `
-      <main class="login">
-        <form id="admin-bootstrap" class="login-card">
-          <img src="icon.png" alt="Mallem" class="logo" onerror="this.style.display='none'">
-          <h1>إعداد المدير لأول مرة</h1>
-          <p class="muted">لم يتم العثور على حساب مدير في Firebase. أدخل مفتاح التفعيل لبدء الإعداد.</p>
-          <div class="field"><label>مفتاح التفعيل</label><input name="bootstrapKey" type="password" autocomplete="off" required></div>
-          <button class="btn primary" type="button" data-action="bootstrap">تفعيل</button>
-          <a class="btn ghost" href="main.html">الرجوع للتطبيق</a>
-        </form>
-      </main>`;
-  }
-  return `
-    <main class="login">
-      <form id="admin-login" class="login-card">
-        <img src="icon.png" alt="Mallem" class="logo" onerror="this.style.display='none'">
-        <h1>دخول الإدارة</h1>
-        <p class="muted">صفحة الإدارة محمية - أدخل اسم المستخدم وكلمة المرور.</p>
-        <div class="field"><label>اسم المستخدم</label><input name="username" autocomplete="username" required></div>
-        <div class="field"><label>كلمة المرور</label><input name="password" type="password" autocomplete="current-password" required></div>
-        <button class="btn primary" type="button" data-action="login">دخول</button>
-        <a class="btn ghost" href="main.html">الرجوع للتطبيق</a>
+  return `<main class="admin-login">
+    <section class="admin-login-card panel">
+      <div class="login-brand">
+        <img src="icon.png" alt="معلم" class="login-logo">
+        <div>
+          <strong>منصة معلم</strong>
+          <span>لوحة الإدارة</span>
+        </div>
+      </div>
+      <span class="eyebrow">دخول محمي عبر Firebase</span>
+      <h1>دخول الإدارة</h1>
+      <p class="login-lead">سجّل الدخول بحساب مدير مُفعّل من Firebase Console. لا توجد كلمات مرور أو مفاتيح إدارة داخل الصفحة.</p>
+      ${state.authError ? `<div class="form-alert" role="alert">${esc(state.authError)}</div>` : ""}
+      <form id="admin-login" class="form" novalidate>
+        <div class="field">
+          <label for="admin-login-name">البريد الإلكتروني أو اسم المستخدم</label>
+          <input id="admin-login-name" name="login" autocomplete="username" required autocapitalize="none" placeholder="admin@example.com">
+        </div>
+        <div class="field">
+          <label for="admin-login-password">كلمة المرور</label>
+          <input id="admin-login-password" name="password" type="password" autocomplete="current-password" required>
+        </div>
+        <button class="btn primary block" type="submit" ${state.busy ? "disabled" : ""}>
+          ${state.busy ? "جارٍ التحقق…" : "تسجيل الدخول"}
+        </button>
       </form>
-    </main>`;
+      <div class="login-security">
+        <span>${icon("shield")} الصلاحيات تُدار من Firebase Console أو Admin SDK فقط.</span>
+      </div>
+      <div class="login-links">
+        <button class="link-btn" type="button" data-action="showSetup">إعداد أول مرة</button>
+        <a href="main.html">العودة إلى التطبيق</a>
+        <a href="SECURITY-DEPLOYMENT.md" target="_blank" rel="noopener">دليل الإعداد الآمن</a>
+      </div>
+    </section>
+  </main>`;
+}
+
+function setupScreen() {
+  return `<main class="admin-login">
+    <section class="admin-login-card setup-card panel">
+      <div class="login-brand">
+        <img src="icon.png" alt="معلم" class="login-logo">
+        <div>
+          <strong>منصة معلم</strong>
+          <span>لوحة الإدارة</span>
+        </div>
+      </div>
+      <span class="eyebrow">تهيئة أول مرة · Firebase Spark</span>
+      <h1>تهيئة لوحة الإدارة</h1>
+      <p class="login-lead">لم يتم العثور على مدير مُفعّل بعد. أنشئ حساب المدير الأول ووثيقة صلاحيته من Firebase Console مباشرة. لا تحتاج إلى Cloud Functions أو خطة Blaze، ولا يوجد أي كود تفعيل أو سر داخل الصفحة.</p>
+
+      <ol class="setup-steps">
+        <li>
+          <span class="setup-step-number">1</span>
+          <div>
+            <strong>أنشئ حساب المدير في Firebase Authentication</strong>
+            <p>افتح <code>Authentication ← Users ← Add user</code>، وأدخل بريداً إلكترونياً وكلمة مرور قوية. تأكد أولاً من تفعيل مزوّد <code>Email/Password</code>.</p>
+          </div>
+        </li>
+        <li>
+          <span class="setup-step-number">2</span>
+          <div>
+            <strong>انسخ UID الخاص بالحساب</strong>
+            <p>سيظهر UID في قائمة المستخدمين بعد إنشاء الحساب. هذا المعرّف هو مفتاح الربط بين حساب الدخول ووثيقة الصلاحية.</p>
+          </div>
+        </li>
+        <li>
+          <span class="setup-step-number">3</span>
+          <div>
+            <strong>أنشئ وثيقة الصلاحية في Firestore</strong>
+            <p>افتح <code>Firestore Database</code> ثم أنشئ المجموعة <code>admins</code> (بحروف صغيرة) وسمِّ الوثيقة بنفس <code>UID</code>. لا تتطلب القواعد الحالية أي حقل داخل الوثيقة؛ وجودها بمعرّف UID هو ما يمنح الصلاحية. يمكن إضافة حقل <code>email</code> للتوضيح فقط. لا تستخدم مجموعة <code>Admin</code> القديمة.</p>
+          </div>
+        </li>
+      </ol>
+
+      <div class="callout">
+        ${icon("shield")}
+        <p>بعد إنشاء الوثيقة، سجّل الدخول بحساب المدير. أول دخول ناجح يسجّل علامة تهيئة عامة غير حساسة في <code>adminConfig/adminSetup</code> حتى تظهر شاشة الدخول العادية للزوار لاحقاً. العلامة لا تمنح أي صلاحية؛ الصلاحية تُتحقق دائماً من وثيقة <code>admins/{UID}</code> أو من Custom Claim باسم <code>admin</code>.</p>
+      </div>
+
+      <div class="setup-actions">
+        <button class="btn primary block" type="button" data-action="showAdminLogin">لدي حساب مدير — تسجيل الدخول</button>
+      </div>
+
+      <div class="login-security">
+        <span>${icon("shield")} لا تُنشئ وثائق <code>admins</code> من كود الواجهة، ولا تشارك كلمة مرور المدير أو UID مع أي شخص غير مخوّل.</span>
+      </div>
+
+      <div class="login-links">
+        <a href="main.html">العودة إلى التطبيق</a>
+        <a href="SECURITY-DEPLOYMENT.md" target="_blank" rel="noopener">دليل الإعداد الكامل</a>
+      </div>
+    </section>
+  </main>`;
 }
 
 function adminShell() {
-  return `
-    <div class="admin-shell">
-      <aside class="sidebar" id="admin-sidebar">
-        <button class="hamburger" id="hamburger-btn" data-action="toggleSidebar">☰</button>
-        <div class="brand"><img src="icon.png" alt=""><span>إدارة معلم</span></div>
-        ${navButton("dashboard", "لوحة التحكم")}
-        ${navButton("craftsmen", "جميع الحرفيين")}
-        ${navButton("new", "جديد")}
-        ${navButton("pending", "قيد المراجعة")}
-        ${navButton("verified", "معتمدين")}
-        ${navButton("photos", "صور الحرفيين")}
-        ${navButton("workphotos", "صور الأعمال")}
-        ${navButton("blacklist", "المحظورين")}
-        ${navButton("settings", "تعديل كلمة المرور و إسم المستخدم")}
-        <button class="nav-btn" data-action="refresh">تحديث البيانات</button>
-        <button class="nav-btn" data-action="logout">خروج</button>
-      </aside>
-      <main class="content">
-        <div class="topline">
-          <div>
-            <h1>${viewTitle()}</h1>
-            <p class="muted">إدارة الحسابات، التحقق، الإعتماد، والحظر من Firebase مباشرة.</p>
-          </div>
-          <a class="btn ghost" href="main.html">فتح التطبيق</a>
+  return `<div class="admin-shell">
+    <aside class="sidebar" id="admin-sidebar">
+      <div class="sidebar-brand">
+        <img src="icon.png" alt="">
+        <div><strong>معلم</strong><span>لوحة الإدارة</span></div>
+      </div>
+      <nav class="admin-nav" aria-label="أقسام الإدارة">
+        <span class="nav-section">نظرة عامة</span>
+        ${navButton("dashboard", "لوحة التحكم", "dashboard")}
+        <span class="nav-section">الحرفيون</span>
+        ${navButton("craftsmen", "جميع الحرفيين", "users")}
+        ${navButton("new", "حسابات جديدة", "user")}
+        ${navButton("pending", "قيد المراجعة", "clock")}
+        ${navButton("verified", "المعتمدون", "check")}
+        <span class="nav-section">المحتوى</span>
+        ${navButton("photos", "الصور الشخصية", "image")}
+        ${navButton("workphotos", "صور الأعمال", "gallery")}
+        <span class="nav-section">الأمان والصيانة</span>
+        ${navButton("blacklist", "المحظورون", "ban")}
+        ${navButton("requests", "صيانة الطلبات", "database")}
+        ${navButton("settings", "إعدادات الدخول", "settings")}
+      </nav>
+      <div class="sidebar-foot">
+        <div class="admin-identity">
+          <span class="avatar">${esc((state.admin?.email || "A").charAt(0).toUpperCase())}</span>
+          <div><strong>مدير معتمد</strong><span dir="ltr">${esc(state.admin?.email || "")}</span></div>
         </div>
-        ${content()}
-      </main>
-    </div>`;
+        <div class="sidebar-actions">
+          <button class="btn ghost sm" type="button" data-action="refresh">${icon("refresh")}<span>تحديث</span></button>
+          <button class="btn danger sm" type="button" data-action="logout">${icon("logout")}<span>خروج</span></button>
+        </div>
+      </div>
+    </aside>
+    <div class="admin-main">
+      <header class="admin-topbar">
+        <button class="icon-btn menu-btn" type="button" data-action="toggleSidebar" aria-label="فتح القائمة">${icon("menu")}</button>
+        <div class="topbar-copy">
+          <h1>${viewTitle()}</h1>
+          <p>${viewSubtitle()}</p>
+        </div>
+        <div class="topbar-actions">
+          <a class="btn ghost sm" href="main.html">${icon("external")}<span>فتح التطبيق</span></a>
+        </div>
+      </header>
+      <main class="admin-content">${content()}</main>
+    </div>
+  </div>`;
 }
 
-function navButton(key, label) {
-  return `<button class="nav-btn ${state.view === key ? "active" : ""}" data-action="view" data-value="${key}">${label}</button>`;
+function navButton(key, label, iconName) {
+  return `<button class="nav-btn ${state.view === key ? "active" : ""}" type="button" data-action="view" data-value="${key}">
+    ${icon(iconName)}<span>${label}</span>
+  </button>`;
 }
 
 function viewTitle() {
   const titles = {
     dashboard: "لوحة التحكم",
     craftsmen: "جميع الحرفيين",
-    new: "جديد",
-    pending: "قيد المراجعة",
-    verified: "معتمدين",
-    blacklist: "المحظورين",
-    photos: "صور الحرفيين",
+    new: "الحسابات الجديدة",
+    pending: "طلبات التوثيق",
+    verified: "الحرفيون المعتمدون",
+    photos: "الصور الشخصية",
     workphotos: "صور الأعمال",
-    settings: "تعديل كلمة المرور و إسم المستخدم"
+    blacklist: "الحسابات المحظورة",
+    requests: "صيانة الطلبات القديمة",
+    settings: "إعدادات الدخول"
   };
-  return titles[state.view] || "Dashboard";
+  return titles[state.view] || "لوحة التحكم";
+}
+
+function viewSubtitle() {
+  const subtitles = {
+    dashboard: "ملخص الحسابات وحالة المنصة.",
+    craftsmen: "كل الحرفيين المسجلين في Firebase.",
+    new: "أحدث الحسابات المسجلة.",
+    pending: "حسابات تنتظر مراجعة الدبلوم المهني.",
+    verified: "الحرفيون الذين تم التحقق منهم.",
+    photos: "إدارة روابط الصور الشخصية للحرفيين.",
+    workphotos: "إدارة معرض صور الأعمال لكل حرفي.",
+    blacklist: "الحسابات الموقوفة وأسباب الإيقاف.",
+    requests: "إضافة معرفات الحساب الآمنة للطلبات القديمة دون حذف أي بيانات.",
+    settings: "تحديث بريد الدخول وكلمة المرور لحساب المدير."
+  };
+  return subtitles[state.view] || "";
 }
 
 function content() {
-  if (state.view === "dashboard") return dashboard();
   if (state.view === "blacklist") return blacklistView();
   if (state.view === "photos") return photosView();
   if (state.view === "workphotos") return workPhotosView();
+  if (state.view === "requests") return maintenanceView();
   if (state.view === "settings") return settingsView();
+  if (state.view === "dashboard") return dashboardView();
   return usersView(filteredUsersForView());
 }
 
-function dashboard() {
-  const stats = getStats();
-  return `
-    <section class="grid stats">
-      ${statCard("الحرفيون", stats.total)}
-      ${statCard("قيد المراجعة", stats.pending)}
-      ${statCard("معتمد", stats.verified)}
-      ${statCard("معتمد", stats.accredited)}
-      ${statCard("محظور", stats.blocked)}
-    </section>
-    <section class="panel">
-      <h2>آخر الحسابات</h2>
-      ${usersTable([...state.users].sort(sortNewest).slice(0, 8))}
-    </section>`;
+function statCard(iconName, label, value, tone = "") {
+  return `<article class="card stat ${tone}">
+    <span class="stat-icon">${icon(iconName)}</span>
+    <div><strong>${value}</strong><span>${label}</span></div>
+  </article>`;
 }
 
-function statCard(label, value) {
-  return `<article class="card stat"><span class="muted">${label}</span><strong>${value}</strong></article>`;
+function dashboardView() {
+  const pros = proUsers();
+  const stats = {
+    total: pros.length,
+    clients: clientUsers().length,
+    pending: pros.filter(user => user.verificationStatus === "pending").length,
+    verified: pros.filter(user => user.verified).length,
+    blocked: state.blacklist.length
+  };
+  const recent = [...pros].sort(sortNewest).slice(0, 8);
+
+  return `
+    <section class="stats-grid">
+      ${statCard("wrench", "حرفي مسجل", stats.total)}
+      ${statCard("users", "زبون مسجل", stats.clients)}
+      ${statCard("clock", "قيد المراجعة", stats.pending, "warn")}
+      ${statCard("shield", "معتمد", stats.verified, "success")}
+      ${statCard("ban", "محظور", stats.blocked, "danger")}
+    </section>
+    <div class="dashboard-grid">
+      <section class="panel">
+        <div class="panel-head">
+          <div><h2>آخر الحسابات</h2><p class="muted small">أحدث الحرفيين المسجلين في المنصة.</p></div>
+          <button class="btn ghost sm" type="button" data-action="view" data-value="craftsmen">عرض الكل</button>
+        </div>
+        ${usersTable(recent)}
+      </section>
+      <aside class="panel side-note">
+        <h2>جاهزية الأمان</h2>
+        <ul class="check-list">
+          <li>${icon("check")}<span>دخول الإدارة عبر Firebase Authentication.</span></li>
+          <li>${icon("check")}<span>لا توجد بيانات دخول أو مفاتيح داخل كود الصفحة.</span></li>
+          <li>${icon("check")}<span>الحظر لا يحذف ملف الحساب أو بياناته.</span></li>
+        </ul>
+        <div class="side-note-block">
+          <strong>ترحيل تدريجي</strong>
+          <p class="muted small">أضف معرفات Firebase للطلبات القديمة لكي تظهر للحرفي داخل التطبيق.</p>
+          <button class="btn primary sm" type="button" data-action="view" data-value="requests">فتح أداة الصيانة</button>
+        </div>
+      </aside>
+    </div>`;
 }
 
 function usersView(users) {
   return `
-    <section class="panel toolbar">
-      <div class="field"><label>بحث</label><input name="search" value="${esc(state.search)}" placeholder="اسم، username، مدينة، حرفة"></div>
-      <button class="btn ghost" data-action="refresh">تحديث</button>
+    <section class="panel admin-toolbar">
+      <div class="field admin-search">
+        <label class="sr-only" for="admin-search-input">بحث</label>
+        <span class="search-icon">${icon("search")}</span>
+        <input id="admin-search-input" name="search" value="${esc(state.search)}" placeholder="ابحث بالاسم أو اسم المستخدم أو المدينة أو الحرفة" autocomplete="off">
+      </div>
+      <button class="btn ghost" type="button" data-action="refresh">${icon("refresh")}<span>تحديث</span></button>
     </section>
-    <section class="panel">${usersTable(users)}</section>`;
+    <section class="panel">
+      <div class="panel-head">
+        <div><h2>${viewTitle()}</h2><p class="muted small" id="users-count">${users.length} حساب</p></div>
+      </div>
+      <div id="users-table-host">${usersTable(users)}</div>
+    </section>`;
 }
 
 function usersTable(users) {
-  if (!users.length) return `<div class="empty">لا توجد حسابات في هذا القسم.</div>`;
-  return `
-    <table class="table">
+  if (!users.length) {
+    return emptyState("search", "لا توجد حسابات مطابقة", "جرّب كلمة بحث أخرى أو حدّث البيانات.");
+  }
+  return `<div class="table-wrap">
+    <table class="admin-table">
       <thead>
         <tr>
           <th>الحرفي</th>
@@ -319,635 +792,884 @@ function usersTable(users) {
         </tr>
       </thead>
       <tbody>${users.map(userRow).join("")}</tbody>
-    </table>`;
+    </table>
+  </div>`;
 }
 
 function userRow(user) {
-  return `
-    <tr>
-      <td><strong><a href="#" data-action="showUser" data-id="${esc(user.docId)}" style="color:var(--primary);text-decoration:none">${esc(displayName(user))}</a></strong><br><span class="muted">${esc(user.phone || "")}</span></td>
-      <td>${esc(user.username || "")}</td>
-      <td>${esc(user.job || "")}</td>
-      <td>${esc(user.city || "")}</td>
-      <td>${statusBadge(user)}</td>
-      <td><div class="actions">${rowActions(user)}</div></td>
-    </tr>`;
-}
-
-function rowActions(user) {
-  const actions = [];
-  actions.push(`<button class="btn ghost" data-action="showUser" data-id="${esc(user.docId)}">عرض</button>`);
-  actions.push(`<button class="btn ghost" data-action="rateUser" data-id="${esc(user.docId)}">${user.rating ? "★".repeat(Number(user.rating)) + "☆".repeat(5 - Number(user.rating)) : "تقييم"}</button>`);
-  if (user.verificationStatus === "pending") {
-    actions.push(`<button class="btn green" data-action="approve" data-id="${esc(user.docId)}">توثيق</button>`);
-    actions.push(`<button class="btn warn" data-action="reject" data-id="${esc(user.docId)}">رفض</button>`);
-  }
-  if (user.verified) {
-    actions.push(`<button class="btn warn" data-action="revoke" data-id="${esc(user.docId)}">إلغاء التوثيق</button>`);
-  }
-  actions.push(`<button class="btn danger" data-action="remove" data-id="${esc(user.docId)}">حظر</button>`);
-  return actions.join("");
+  const photo = safeImageUrl(user.photoURL);
+  const name = displayName(user);
+  return `<tr>
+    <td data-label="الحرفي">
+      <div class="table-person">
+        <span class="avatar">${photo ? `<img src="${esc(photo)}" alt="" loading="lazy">` : esc(name.charAt(0) || "م")}</span>
+        <div><strong>${esc(name)}</strong><span class="muted small" dir="ltr">${esc(user.phone || "")}</span></div>
+      </div>
+    </td>
+    <td data-label="اسم المستخدم">${esc(user.username || "—")}</td>
+    <td data-label="الحرفة">${esc(user.job || "—")}</td>
+    <td data-label="المدينة">${esc(user.city || "—")}</td>
+    <td data-label="الحالة">${statusBadge(user)}</td>
+    <td data-label="إجراءات">
+      <div class="row-actions">
+        <button class="btn ghost sm" type="button" data-action="showUser" data-id="${esc(user.docId)}">عرض</button>
+        <button class="btn ghost sm" type="button" data-action="rateUser" data-id="${esc(user.docId)}">تقييم</button>
+        ${user.verificationStatus === "pending" ? `
+          <button class="btn green sm" type="button" data-action="approve" data-id="${esc(user.docId)}">توثيق</button>
+          <button class="btn warn sm" type="button" data-action="reject" data-id="${esc(user.docId)}">رفض</button>` : ""}
+        ${user.verified ? `<button class="btn warn sm" type="button" data-action="revoke" data-id="${esc(user.docId)}">إلغاء التوثيق</button>` : ""}
+        ${user.status !== "blocked" ? `<button class="btn danger sm" type="button" data-action="remove" data-id="${esc(user.docId)}">حظر</button>` : ""}
+      </div>
+    </td>
+  </tr>`;
 }
 
 function photosView() {
-  const noPhotoUsers = state.users.filter(u => !u.photoURL);
+  const pros = proUsers();
+  const missing = pros.filter(user => !safeImageUrl(user.photoURL)).length;
   return `
-    <section class="panel">
-      <p class="muted" style="margin:0 0 14px">${noPhotoUsers.length} حرفي بدون صورة شخصية. أدخل رابط الصورة لكل حرفي ثم اضغط حفظ.</p>
+    <section class="panel intro-panel">
+      <div><h2>الصور الشخصية</h2><p class="muted">${missing} حرفي بدون صورة شخصية. ألصق رابط صورة مباشر ثم اضغط حفظ.</p></div>
     </section>
-    <section class="photo-grid">${state.users.length ? state.users.map(photoCard).join("") : `<div class="empty">لا يوجد حرفيين.</div>`}</section>`;
+    <section class="photo-grid">${pros.length ? pros.map(photoCard).join("") : emptyState("users", "لا يوجد حرفيون")}</section>`;
 }
 
 function photoCard(user) {
   const name = displayName(user);
-  return `
-    <article class="card photo-card" data-id="${esc(user.docId)}">
-      <div class="photo-card-head">
-        <div class="avatar">${user.photoURL ? `<img src="${esc(user.photoURL)}" alt="">` : esc(name[0] || "م")}</div>
-        <div class="photo-card-info">
-          <strong>${esc(name)}</strong>
-          <span class="muted">${esc(user.phone || "")} · ${esc(user.job || "")}</span>
-        </div>
+  const photo = safeImageUrl(user.photoURL);
+  return `<article class="card photo-card">
+    <div class="photo-card-head">
+      <span class="avatar">${photo ? `<img src="${esc(photo)}" alt="" loading="lazy">` : esc(name.charAt(0) || "م")}</span>
+      <div class="photo-card-info"><strong>${esc(name)}</strong><span class="muted small">${esc(user.job || "")} · ${esc(user.city || "")}</span></div>
+    </div>
+    <div class="photo-card-body">
+      <div class="field">
+        <label class="sr-only" for="photo-${esc(user.docId)}">رابط الصورة</label>
+        <input id="photo-${esc(user.docId)}" type="url" class="photo-url-input" data-id="${esc(user.docId)}" value="${esc(photo)}" placeholder="https://example.com/photo.jpg">
       </div>
-      <div class="photo-card-body">
-        <input type="text" class="photo-url-input" data-id="${esc(user.docId)}" value="${esc(user.photoURL || "")}" placeholder="https://example.com/photo.jpg">
-        <button class="btn primary" data-action="setPhoto" data-id="${esc(user.docId)}">حفظ</button>
-        ${user.photoURL ? `<button class="btn danger" data-action="removePhoto" data-id="${esc(user.docId)}">حذف</button>` : ""}
+      <div class="row-actions">
+        <button class="btn primary sm" type="button" data-action="setPhoto" data-id="${esc(user.docId)}">حفظ</button>
+        ${photo ? `<button class="btn danger sm" type="button" data-action="removePhoto" data-id="${esc(user.docId)}">حذف</button>` : ""}
       </div>
-    </article>`;
+    </div>
+  </article>`;
 }
 
 function workPhotosView() {
-  const totalWith = state.users.filter(u => u.workPhotos?.length).length;
-  const totalPhotos = state.users.reduce((s, u) => s + (u.workPhotos?.length || 0), 0);
+  const pros = proUsers();
+  const totalPhotos = pros.reduce((sum, user) => sum + (user.workPhotos?.length || 0), 0);
   return `
-    <section class="panel">
-      <p class="muted" style="margin:0 0 14px">${totalWith} حرفي لديهم صور أعمال (إجمالي ${totalPhotos} صورة). أضف روابط صور الأعمال لكل حرفي.</p>
+    <section class="panel intro-panel">
+      <div><h2>صور الأعمال</h2><p class="muted">${pros.filter(user => user.workPhotos?.length).length} حرفي لديهم صور أعمال، بإجمالي ${totalPhotos} صورة.</p></div>
     </section>
-    <section class="photo-grid">${state.users.length ? state.users.map(workPhotoCard).join("") : `<div class="empty">لا يوجد حرفيين.</div>`}</section>`;
+    <section class="photo-grid">${pros.length ? pros.map(workPhotoCard).join("") : emptyState("users", "لا يوجد حرفيون")}</section>`;
 }
 
 function workPhotoCard(user) {
   const name = displayName(user);
-  const photos = user.workPhotos || [];
-  return `
-    <article class="card photo-card" data-id="${esc(user.docId)}">
-      <div class="photo-card-head">
-        <div class="avatar">${user.photoURL ? `<img src="${esc(user.photoURL)}" alt="">` : esc(name[0] || "م")}</div>
-        <div class="photo-card-info">
-          <strong>${esc(name)}</strong>
-          <span class="muted">${esc(user.phone || "")} · ${esc(user.job || "")}</span>
-        </div>
+  const photos = Array.isArray(user.workPhotos) ? user.workPhotos : [];
+  const photo = safeImageUrl(user.photoURL);
+  return `<article class="card photo-card">
+    <div class="photo-card-head">
+      <span class="avatar">${photo ? `<img src="${esc(photo)}" alt="" loading="lazy">` : esc(name.charAt(0) || "م")}</span>
+      <div class="photo-card-info"><strong>${esc(name)}</strong><span class="muted small">${esc(user.job || "")} · ${photos.length} صورة</span></div>
+    </div>
+    <div class="workphoto-list">${photos.length ? photos.map((url, index) => `
+      <div class="workphoto-item">
+        <img src="${esc(url)}" alt="" loading="lazy">
+        <span class="workphoto-url" dir="ltr">${esc(url)}</span>
+        <button class="btn danger sm" type="button" data-action="removeWorkPhoto" data-id="${esc(user.docId)}" data-value="${index}" aria-label="حذف الصورة">${icon("close")}</button>
+      </div>`).join("") : `<span class="muted small">لا توجد صور أعمال بعد.</span>`}</div>
+    <div class="photo-card-body">
+      <div class="field">
+        <label class="sr-only" for="workphoto-${esc(user.docId)}">رابط صورة العمل</label>
+        <input id="workphoto-${esc(user.docId)}" type="url" class="workphoto-input" data-id="${esc(user.docId)}" placeholder="https://example.com/work.jpg">
       </div>
-      <div class="workphoto-list">${photos.length ? photos.map((url, i) => `
-        <div class="workphoto-item">
-          <img src="${esc(url)}" alt="">
-          <span class="workphoto-url">${esc(url)}</span>
-          <button class="btn danger" data-action="removeWorkPhoto" data-id="${esc(user.docId)}" data-value="${i}">✕</button>
-        </div>`).join("") : `<span class="muted" style="font-size:13px">لا توجد صور بعد.</span>`}
-      </div>
-      <div class="photo-card-body">
-        <input type="text" class="workphoto-input" data-id="${esc(user.docId)}" placeholder="https://example.com/work.jpg">
-        <button class="btn primary" data-action="addWorkPhoto" data-id="${esc(user.docId)}">إضافة</button>
-      </div>
-    </article>`;
+      <button class="btn primary sm" type="button" data-action="addWorkPhoto" data-id="${esc(user.docId)}">إضافة صورة</button>
+    </div>
+  </article>`;
 }
 
 function blacklistView() {
-  if (!state.blacklist.length) return `<section class="panel"><div class="empty">قائمة الحظر فارغة.</div></section>`;
-  return `
-    <section class="panel">
-      <table class="table">
-        <thead>
-          <tr><th>الاسم</th><th>السبب</th><th>التاريخ</th><th>إجراءات</th></tr>
-        </thead>
+  if (!state.blacklist.length) {
+    return `<section class="panel">${emptyState("shield", "قائمة الحظر فارغة", "لن يظهر هنا إلا الحساب الذي يتم إيقافه من صفحة الحسابات.")}</section>`;
+  }
+  return `<section class="panel">
+    <div class="table-wrap">
+      <table class="admin-table">
+        <thead><tr><th>الحساب</th><th>اسم المستخدم</th><th>السبب</th><th>تاريخ الإيقاف</th><th>إجراءات</th></tr></thead>
         <tbody>${state.blacklist.map(item => `
           <tr>
-            <td>${esc(item.fullName || item.username || "")}</td>
-            <td>${esc(item.reason || "")}</td>
-            <td>${esc(formatDate(item.blacklistedAt || item.createdAt))}</td>
-            <td><button class="btn ghost" data-action="showUser" data-id="${esc(item.docId)}">عرض</button> <button class="btn green" data-action="restore" data-id="${esc(item.docId)}">إسترجاع</button></td>
+            <td data-label="الحساب"><strong>${esc(displayName(item))}</strong></td>
+            <td data-label="اسم المستخدم">${esc(item.username || "—")}</td>
+            <td data-label="السبب">${esc(item.reason || "—")}</td>
+            <td data-label="تاريخ الإيقاف">${esc(formatDate(item.blacklistedAt || item.createdAt))}</td>
+            <td data-label="إجراءات"><div class="row-actions">
+              <button class="btn ghost sm" type="button" data-action="showUser" data-id="${esc(item.docId)}">عرض</button>
+              <button class="btn green sm" type="button" data-action="restore" data-id="${esc(item.docId)}">استرجاع</button>
+            </div></td>
           </tr>`).join("")}</tbody>
       </table>
+    </div>
+  </section>`;
+}
+
+function maintenanceView() {
+  const report = state.maintenance;
+  return `
+    <section class="panel intro-panel">
+      <div>
+        <span class="eyebrow">ترحيل آمن دون حذف</span>
+        <h2>ربط الطلبات القديمة بالحسابات</h2>
+        <p class="muted">الطلبات القديمة لا تحتوي على معرفات Firebase، لذلك لا يمكن للحرفي قراءتها بعد تطبيق القواعد الجديدة. هذه الأداة تضيف فقط الحقول الناقصة <code>proUid</code> و<code>proDocId</code> و<code>clientUid</code>، ولا تحذف أي طلب أو حساب.</p>
+      </div>
+      <button class="btn primary" type="button" data-action="repairRequests" ${state.busy ? "disabled" : ""}>
+        ${icon("tools")}<span>${state.busy ? "جارٍ الفحص…" : "فحص وإصلاح الطلبات"}</span>
+      </button>
+    </section>
+    ${report ? `<section class="report-grid">
+      ${statCard("database", "إجمالي الطلبات", report.total)}
+      ${statCard("check", "طلبات تم تحديثها", report.updated, "success")}
+      ${statCard("wrench", "طلبات ارتبطت بحرفي", report.linkedPros)}
+      ${statCard("users", "طلبات ارتبطت بزبون", report.linkedClients)}
+      ${statCard("clock", "مرتبطة مسبقاً", report.alreadySecure)}
+      ${statCard("ban", "بدون حرفي مطابق", report.unlinkedPros, "warn")}
+      ${statCard("ban", "بدون زبون مطابق", report.unlinkedClients, "warn")}
+    </section>` : ""}
+    <section class="panel">
+      <h2>ملاحظات مهمة</h2>
+      <ul class="plain-list">
+        <li>حسابات الزبناء القديمة كانت محلية فقط على المتصفح. لا يمكن للإدارة إنشاء ارتباط لها إلا بعد أن يقوم الزبون بتأمين حسابه من داخل التطبيق.</li>
+        <li>الطلبات التي تعذر ربطها بحرفي ستبقى محفوظة في Firestore، لكنها لن تظهر داخل التطبيق حتى تتم مطابقة معرف الحرفي.</li>
+        <li>بعد الترحيل، يمكن للحرفي فتح صفحة الطلبات ورؤية طلباته الجديدة فقط وفق قواعد الأمان المنشورة.</li>
+      </ul>
     </section>`;
 }
 
 function settingsView() {
-  return `
-    <section class="panel" style="max-width:520px">
-      <h2 style="margin:0 0 8px">تعديل بيانات الدخول</h2>
-      <p class="muted" style="margin:0 0 20px">تحديث اسم المستخدم أو كلمة المرور الخاصة بلوحة الإدارة.</p>
-      <form id="admin-settings-form">
-        <div class="field"><label>اسم المستخدم الجديد</label><input name="newUsername" id="settings-username" required></div>
-        <div class="field"><label>كلمة المرور الحالية</label><input name="currentPassword" type="password" required></div>
-        <div class="field"><label>كلمة المرور الجديدة</label><input name="newPassword" type="password" required></div>
-        <div class="field"><label>تأكيد كلمة المرور الجديدة</label><input name="confirmPassword" type="password" required></div>
-        <button class="btn primary" type="button" data-action="saveSettings">حفظ التغييرات</button>
-        <span id="settings-feedback" style="margin-right:12px;font-size:13px"></span>
-      </form>
-    </section>`;
-}
-
-function renderModal() {
-  const existing = document.getElementById("modal");
-  if (existing) existing.remove();
-  const user = state.modalUser;
-  if (!user) return;
-  const div = document.createElement("div");
-  div.className = "modal-overlay";
-  div.id = "modal";
-  div.innerHTML = `
-    <div class="modal" role="dialog">
-      <div class="modal-head">
-        <div style="display:flex;align-items:center;gap:12px">
-          <div class="avatar" style="width:48px;height:48px;font-size:20px">${user.photoURL ? `<img src="${esc(user.photoURL)}" alt="" style="width:100%;height:100%;object-fit:cover;border-radius:50%">` : esc(displayName(user)[0] || "م")}</div>
-          <h2>${esc(displayName(user))}</h2>
-        </div>
-        <button class="btn ghost" data-action="closeModal">✕</button>
+  return `<section class="panel settings-panel">
+    <div class="panel-head">
+      <div><h2>بيانات دخول المدير</h2><p class="muted small">البريد الحالي: <strong dir="ltr">${esc(state.admin?.email || "")}</strong></p></div>
+    </div>
+    <form id="admin-settings-form" class="form">
+      <div class="field">
+        <label for="settings-login">البريد الإلكتروني أو اسم المستخدم الجديد</label>
+        <input id="settings-login" name="newLogin" value="${esc(state.admin?.email || "")}" autocomplete="username" autocapitalize="none" required>
+        <span class="field-hint">إذا لم تكتب <code>@</code> فسيتم استخدام النطاق <code>@mallem.com</code>.</span>
       </div>
-      <div class="modal-body">
-        <div class="field-group">
-          <div class="field"><label>الإسم الكامل</label><span>${esc(user.fullName || "")}</span></div>
-          <div class="field"><label>إسم المستخدم</label><span>${esc(user.username || "")}</span></div>
-          <div class="field"><label>رقم الهاتف</label><span><a href="tel:${esc(user.phone)}">${esc(user.phone || "")}</a></span></div>
-          <div class="field"><label>واتساب</label><span><a href="https://wa.me/${esc(user.whatsap || user.phone)}" target="_blank">${esc(user.whatsap || user.phone || "")}</a></span></div>
-          <div class="field"><label>الحرفة</label><span>${esc(user.job || "")}</span></div>
-          <div class="field"><label>المدينة</label><span>${esc(user.city || "")}</span></div>
-          <div class="field"><label>العنوان</label><span>${esc(user.address || "")}</span></div>
-          <div class="field"><label>الدبلوم</label><span>${user.hasDiploma ? "نعم" : "لا"}</span></div>
-          <div class="field"><label>حالة التوثيق</label><span>${statusBadge(user)}</span></div>
-          <div class="field"><label>التقييم</label><span>${esc(user.rating || "")}</span></div>
-          <div class="field"><label>تاريخ التسجيل</label><span>${formatDate(user.createdAt)}</span></div>
-          ${user.reason ? `<div class="field"><label>سبب الحظر</label><span style="color:var(--danger)">${esc(user.reason)}</span></div>` : ""}
-          ${user.blacklistedAt ? `<div class="field"><label>تاريخ الحظر</label><span>${formatDate(user.blacklistedAt)}</span></div>` : ""}
-          <div class="field"><label>الحالة</label><span>${esc(user.status || "active")}</span></div>
+      <div class="field">
+        <label for="settings-current">كلمة المرور الحالية</label>
+        <input id="settings-current" name="currentPassword" type="password" autocomplete="current-password" required>
+      </div>
+      <div class="grid two">
+        <div class="field">
+          <label for="settings-new">كلمة المرور الجديدة</label>
+          <input id="settings-new" name="newPassword" type="password" autocomplete="new-password" minlength="8" placeholder="اتركها فارغة لعدم التغيير">
+        </div>
+        <div class="field">
+          <label for="settings-confirm">تأكيد كلمة المرور</label>
+          <input id="settings-confirm" name="confirmPassword" type="password" autocomplete="new-password" minlength="8">
         </div>
       </div>
-      <div class="modal-foot">
-        <div class="actions">
-          ${user.verificationStatus === "pending" ? `
-            <button class="btn green" data-action="approve" data-id="${esc(user.docId)}">توثيق الحساب ✓</button>
-            <button class="btn warn" data-action="reject" data-id="${esc(user.docId)}">رفض التوثيق ✕</button>
-          ` : ""}
-          ${!user.reason ? `<button class="btn danger" data-action="remove" data-id="${esc(user.docId)}">حظر وإضافة إلى القائمة السوداء</button>` : `<button class="btn green" data-action="restore" data-id="${esc(user.docId)}">إسترجاع الحساب</button>`}
-        </div>
+      <div class="callout">
+        ${icon("shield")}
+        <p>تغيير البريد أو كلمة المرور لا يغيّر صلاحية الإدارة. الصلاحية مرتبطة بمعرّف الحساب في Firebase، ويجب إدارتها من Firebase Console.</p>
       </div>
-    </div>`;
-  document.body.appendChild(div);
-  div.addEventListener("click", (e) => {
-    if (e.target === div) { state.modalUser = null; render(); }
-  });
+      <button class="btn primary" type="submit" ${state.busy ? "disabled" : ""}>${state.busy ? "جارٍ الحفظ…" : "حفظ التغييرات"}</button>
+    </form>
+  </section>`;
 }
 
-function showUserModal(docId) {
-  const user = state.users.find(item => item.docId === docId) || 
-               state.blacklist.find(item => item.docId === docId);
-  if (!user) return fail("الحساب غير موجود.");
-  state.modalUser = user;
-  render();
-}
-
-function rateUser(docId) {
-  const user = state.users.find(item => item.docId === docId);
-  if (!user) return fail("الحساب غير موجود.");
-  const current = user.rating ? Number(user.rating) : 0;
-  renderRatingModal(docId, current);
-}
-
-function renderRatingModal(docId, current) {
-  const existing = document.getElementById("rating-modal");
-  if (existing) existing.remove();
-  const div = document.createElement("div");
-  div.className = "modal-overlay";
-  div.id = "rating-modal";
-  div.innerHTML = `
-    <div class="modal" role="dialog" style="text-align:center">
-      <div class="modal-head"><h2>تقييم الحرفي</h2><button class="btn ghost" data-action="closeRatingModal">✕</button></div>
-      <div class="modal-body" style="padding:24px 20px">
-        <p style="margin:0 0 14px;color:var(--muted)">اختر عدد النجوم:</p>
-        <div class="stars" style="font-size:42px;direction:ltr;cursor:pointer">${[1,2,3,4,5].map(n => `<span class="star" data-action="setRating" data-id="${esc(docId)}" data-value="${n}" style="${n <= current ? 'color:#f59e0b' : 'color:#d0d5dd'}">★</span>`).join(" ")}</div>
-        <p style="margin:14px 0 0;color:var(--muted);font-size:13px" id="rating-label">${current > 0 ? `${"★".repeat(current)}${"☆".repeat(5 - current)}` : "لم يتم التقييم بعد"}</p>
-      </div>
-    </div>`;
-  document.body.appendChild(div);
-  div.addEventListener("click", (e) => {
-    if (e.target === div) div.remove();
-  });
-}
-
-async function setRating(docId, value) {
-  if (state.busy) return;
-  state.busy = true;
-  const user = state.users.find(item => item.docId === docId);
-  if (!user) { state.busy = false; return fail("الحساب غير موجود."); }
-  try {
-    const rating = Math.min(5, Math.max(1, parseInt(value, 10) || 0));
-    await updateDoc(doc(db, USERS_COLLECTION, docId), { rating, updatedAt: serverTimestamp() });
-    user.rating = rating;
-    toast(`تم تقييم ${displayName(user)} بـ ${rating} ${"★".repeat(rating)}${"☆".repeat(5 - rating)}`);
-    if (state.modalUser?.docId === docId) state.modalUser = { ...user };
-    render();
-    state.busy = false;
-    return true;
-  } catch (error) {
-    state.busy = false;
-    return showError("تعذر تحديث التقييم في Firebase.", error);
-  }
-}
-
-async function setPhoto(docId, photoURL) {
-  if (state.busy) return;
-  state.busy = true;
-  const user = state.users.find(item => item.docId === docId);
-  if (!user) { state.busy = false; return fail("الحساب غير موجود."); }
-  try {
-    await updateDoc(doc(db, USERS_COLLECTION, docId), { photoURL, updatedAt: serverTimestamp() });
-    user.photoURL = photoURL;
-    toast(photoURL ? `تم حفظ صورة ${displayName(user)} بنجاح.` : `تم إزالة صورة ${displayName(user)}.`);
-    render();
-    state.busy = false;
-    return true;
-  } catch (error) {
-    state.busy = false;
-    return showError("تعذر حفظ الصورة في Firebase.", error);
-  }
-}
-
-async function addWorkPhoto(docId, url) {
-  if (state.busy) return;
-  state.busy = true;
-  const user = state.users.find(item => item.docId === docId);
-  if (!user) { state.busy = false; return fail("الحساب غير موجود."); }
-  try {
-    const workPhotos = [...(user.workPhotos || []), url];
-    await updateDoc(doc(db, USERS_COLLECTION, docId), { workPhotos, updatedAt: serverTimestamp() });
-    user.workPhotos = workPhotos;
-    toast(`تم إضافة صورة عمل لـ ${displayName(user)}.`);
-    render();
-    state.busy = false;
-    return true;
-  } catch (error) {
-    state.busy = false;
-    return showError("تعذر إضافة الصورة في Firebase.", error);
-  }
-}
-
-async function removeWorkPhoto(docId, index) {
-  if (state.busy) return;
-  state.busy = true;
-  const user = state.users.find(item => item.docId === docId);
-  if (!user) { state.busy = false; return fail("الحساب غير موجود."); }
-  try {
-    const workPhotos = (user.workPhotos || []).filter((_, i) => i !== index);
-    await updateDoc(doc(db, USERS_COLLECTION, docId), { workPhotos, updatedAt: serverTimestamp() });
-    user.workPhotos = workPhotos;
-    toast(`تم حذف صورة عمل لـ ${displayName(user)}.`);
-    render();
-    state.busy = false;
-    return true;
-  } catch (error) {
-    state.busy = false;
-    return showError("تعذر حذف الصورة في Firebase.", error);
-  }
+function emptyState(iconName, title, text = "") {
+  return `<div class="empty">
+    ${icon(iconName)}
+    <strong>${esc(title)}</strong>
+    ${text ? `<span>${esc(text)}</span>` : ""}
+  </div>`;
 }
 
 function filteredUsersForView() {
-  let users = [...state.users];
-  if (state.view === "new") users = users.sort(sortNewest).slice(0, 50);
-  if (state.view === "pending") users = users.filter(u => u.verificationStatus === "pending");
-  if (state.view === "verified") users = users.filter(u => u.verified === true);
-  const q = state.search.trim().toLowerCase();
-  if (q) {
-    users = users.filter(u => `${displayName(u)} ${u.username || ""} ${u.job || ""} ${u.city || ""}`.toLowerCase().includes(q));
+  let users = proUsers();
+  if (state.view === "new") users = users.slice(0, 50);
+  if (state.view === "pending") users = users.filter(user => user.verificationStatus === "pending");
+  if (state.view === "verified") users = users.filter(user => user.verified === true);
+  const query = state.search.trim().toLowerCase();
+  if (query) {
+    users = users.filter(user =>
+      `${displayName(user)} ${user.username || ""} ${user.job || ""} ${user.city || ""}`.toLowerCase().includes(query)
+    );
   }
   return users;
 }
 
-async function login() {
-  const form = document.querySelector("#admin-login");
-  const username = form?.querySelector("input[name='username']")?.value.trim() || "";
-  const password = form?.querySelector("input[name='password']")?.value || "";
-  if (!username || !password) return fail("أدخل اسم المستخدم وكلمة المرور.");
-  if (!(await initFirebase())) return false;
-  const creds = await getAdminCreds();
-  if (!creds) return fail("لم يتم العثور على بيانات المدير في Firebase. تأكد من اتصال قاعدة البيانات.");
-  const hash = await hashPassword(password);
-  if (username === creds.username && hash === creds.passwordHash) {
-    state.authed = true;
-    save("mallem_admin_session", { ok: true, at: Date.now() });
-    render();
-    await loadData();
-    return true;
-  }
-  return fail("اسم المستخدم أو كلمة المرور غير صحيحين.");
+function renderUsersTable() {
+  const host = document.getElementById("users-table-host");
+  if (!host) return;
+  const users = filteredUsersForView();
+  host.innerHTML = usersTable(users);
+  const count = document.getElementById("users-count");
+  if (count) count.textContent = `${users.length} حساب`;
 }
 
-async function saveSettings() {
-  const form = document.querySelector("#admin-settings-form");
-  if (!form) return;
-  const newUsername = form.querySelector("input[name='newUsername']")?.value.trim() || "";
-  const currentPassword = form.querySelector("input[name='currentPassword']")?.value || "";
-  const newPassword = form.querySelector("input[name='newPassword']")?.value || "";
-  const confirmPassword = form.querySelector("input[name='confirmPassword']")?.value || "";
-  const feedback = document.getElementById("settings-feedback");
-  if (!newUsername || !currentPassword || !newPassword || !confirmPassword) {
-    if (feedback) feedback.textContent = "يرجى ملء جميع الحقول.";
-    return;
-  }
-  if (newPassword !== confirmPassword) {
-    if (feedback) { feedback.textContent = "كلمة المرور الجديدة وتأكيدها غير متطابقين."; feedback.style.color = "var(--danger)"; }
-    return;
-  }
-  if (newPassword.length < 6) {
-    if (feedback) { feedback.textContent = "كلمة المرور يجب أن تحتوي على 6 أحرف على الأقل."; feedback.style.color = "var(--danger)"; }
-    return;
-  }
-  const creds = await getAdminCreds();
-  if (!creds) {
-    if (feedback) { feedback.textContent = "تعذر قراءة بيانات المدير من Firebase."; feedback.style.color = "var(--danger)"; }
-    return;
-  }
-  const currentHash = await hashPassword(currentPassword);
-  if (currentHash !== creds.passwordHash) {
-    if (feedback) { feedback.textContent = "كلمة المرور الحالية غير صحيحة."; feedback.style.color = "var(--danger)"; }
-    return;
-  }
-  const newHash = await hashPassword(newPassword);
-  const ok = await saveAdminCreds(newUsername, newHash);
-  if (ok) {
-    if (feedback) { feedback.textContent = "تم حفظ التغييرات بنجاح."; feedback.style.color = "var(--primary)"; }
-  } else {
-    if (feedback) { feedback.textContent = "تعذر حفظ التغييرات في Firebase."; feedback.style.color = "var(--danger)"; }
-  }
+/* --------------------------------------------------------------------------
+   User details and rating modals
+   -------------------------------------------------------------------------- */
+function findUserByDocId(docId) {
+  return state.users.find(user => user.docId === docId) || null;
 }
 
-async function bootstrap() {
-  const form = document.querySelector("#admin-bootstrap");
-  if (!form) return;
-  const key = form.querySelector("input[name='bootstrapKey']")?.value || "";
-  if (key !== "Amine061077513017112010") return fail("مفتاح التفعيل غير صحيح.");
-  state.needsSetup = false;
-  state.setupNew = true;
+function findBlacklistEntryForUser(user) {
+  if (!user) return null;
+  return state.blacklist.find(item =>
+    item.docId === user.docId ||
+    (user.uid && (item.uid === user.uid || item.docId === user.uid))
+  ) || null;
+}
+
+function openUserModal(docId) {
+  const user = findUserByDocId(docId) || state.blacklist.find(item => item.docId === docId);
+  if (!user) return fail("الحساب غير موجود.");
+  state.modalUser = user;
   render();
-}
-
-async function setupAdmin() {
-  const form = document.querySelector("#admin-setup");
-  if (!form) return;
-  const username = form.querySelector("input[name='username']")?.value.trim() || "";
-  const password = form.querySelector("input[name='password']")?.value || "";
-  const confirm = form.querySelector("input[name='confirm']")?.value || "";
-  if (!username || !password || !confirm) return fail("يرجى ملء جميع الحقول.");
-  if (password !== confirm) return fail("كلمة المرور وتأكيدها غير متطابقين.");
-  if (password.length < 6) return fail("كلمة المرور يجب أن تحتوي على 6 أحرف على الأقل.");
-  const hash = await hashPassword(password);
-  const ok = await saveAdminCreds(username, hash);
-  if (!ok) return fail("تعذر حفظ بيانات المدير في Firebase. تأكد من صلاحيات Firestore.");
-  state.authed = true;
-  state.setupNew = false;
-  save("mallem_admin_session", { ok: true, at: Date.now() });
-  render();
-  await loadData();
   return true;
 }
 
-function logout() {
-  state.authed = false;
-  state.users = [];
-  state.blacklist = [];
-  state.setupNew = false;
-  state.needsSetup = false;
-  remove("mallem_admin_session");
-  render();
+function renderUserModal() {
+  const user = state.modalUser;
+  if (!user) return;
+  const photo = safeImageUrl(user.photoURL);
+  const name = displayName(user);
+  const phone = String(user.phone || "");
+  const whatsapp = String(user.whatsapp || user.phone || "");
+  const blacklistEntry = findBlacklistEntryForUser(user);
+  const blocked = user.status === "blocked" || Boolean(blacklistEntry) || Boolean(user.reason);
+  const moderationActions = [];
+
+  if (user.verificationStatus === "pending") {
+    moderationActions.push(`<button class="btn green" type="button" data-action="approve" data-id="${esc(user.docId)}">توثيق الحساب</button>`);
+    moderationActions.push(`<button class="btn warn" type="button" data-action="reject" data-id="${esc(user.docId)}">رفض التوثيق</button>`);
+  }
+  if (user.verified) {
+    moderationActions.push(`<button class="btn warn" type="button" data-action="revoke" data-id="${esc(user.docId)}">إلغاء التوثيق</button>`);
+  }
+  if (blocked) {
+    if (blacklistEntry) {
+      moderationActions.push(`<button class="btn green" type="button" data-action="restore" data-id="${esc(blacklistEntry.docId)}">استرجاع الحساب</button>`);
+    }
+  } else {
+    moderationActions.push(`<button class="btn danger solid" type="button" data-action="remove" data-id="${esc(user.docId)}">حظر الحساب</button>`);
+  }
+
+  const div = document.createElement("div");
+  div.className = "modal-overlay";
+  div.id = "modal";
+  div.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-labelledby="user-modal-title">
+    <div class="modal-head">
+      <div class="pro-head">
+        <span class="avatar">${photo ? `<img src="${esc(photo)}" alt="">` : esc(name.charAt(0) || "م")}</span>
+        <div>
+          <h2 id="user-modal-title">${esc(name)}</h2>
+          <div class="meta-row">${statusBadge(user)}</div>
+        </div>
+      </div>
+      <button class="icon-btn" type="button" data-action="closeModal" aria-label="إغلاق">${icon("close")}</button>
+    </div>
+    <div class="modal-body">
+      <div class="field-group">
+        <div class="field"><span>الاسم الكامل</span><strong>${esc(user.fullName || "—")}</strong></div>
+        <div class="field"><span>اسم المستخدم</span><strong dir="ltr">${esc(user.username || "—")}</strong></div>
+        <div class="field"><span>الهاتف</span><strong>${telHref(phone) ? `<a href="${esc(telHref(phone))}" dir="ltr">${esc(phone)}</a>` : "—"}</strong></div>
+        <div class="field"><span>واتساب</span><strong>${whatsappHref(whatsapp) ? `<a href="${esc(whatsappHref(whatsapp))}" target="_blank" rel="noopener" dir="ltr">${esc(whatsapp)}</a>` : "—"}</strong></div>
+        <div class="field"><span>الحرفة</span><strong>${esc(user.job || "—")}</strong></div>
+        <div class="field"><span>المدينة</span><strong>${esc(user.city || "—")}</strong></div>
+        <div class="field"><span>العنوان</span><strong>${esc(user.address || "—")}</strong></div>
+        <div class="field"><span>الدبلوم المهني</span><strong>${user.hasDiploma ? "نعم" : "لا"}</strong></div>
+        <div class="field"><span>التقييم</span><strong>${user.rating ? `${esc(user.rating)} / 5` : "جديد"}</strong></div>
+        <div class="field"><span>تاريخ التسجيل</span><strong>${esc(formatDate(user.createdAt))}</strong></div>
+        <div class="field"><span>معرّف الحساب</span><strong dir="ltr" class="mono">${esc(user.uid || user.docId || "—")}</strong></div>
+        ${user.reason ? `<div class="field"><span>سبب الحظر</span><strong class="text-danger">${esc(user.reason)}</strong></div>` : ""}
+        ${user.blacklistedAt ? `<div class="field"><span>تاريخ الحظر</span><strong>${esc(formatDate(user.blacklistedAt))}</strong></div>` : ""}
+      </div>
+      ${user.workPhotos?.length ? `<div class="gallery-section">
+        <span class="gallery-label">صور الأعمال (${user.workPhotos.length})</span>
+        <div class="gallery-thumbs">${user.workPhotos.map(url => `<a href="${esc(url)}" target="_blank" rel="noopener"><img class="gallery-thumb" src="${esc(url)}" alt="" loading="lazy"></a>`).join("")}</div>
+      </div>` : ""}
+    </div>
+    <div class="modal-foot">
+      <div class="row-actions">
+        <button class="btn ghost" type="button" data-action="rateUser" data-id="${esc(user.docId)}">تقييم الحرفي</button>
+        ${moderationActions.join("")}
+      </div>
+    </div>
+  </div>`;
+  document.body.appendChild(div);
+  div.addEventListener("click", (event) => {
+    if (event.target === div) {
+      state.modalUser = null;
+      render();
+    }
+  });
 }
 
-async function setVerification(docId, approved) {
-  if (state.busy) return;
+function renderRatingModal(docId, current) {
+  document.getElementById("rating-modal")?.remove();
+  const div = document.createElement("div");
+  div.className = "modal-overlay";
+  div.id = "rating-modal";
+  div.innerHTML = `<div class="modal rating-modal" role="dialog" aria-modal="true" aria-label="تقييم الحرفي">
+    <div class="modal-head">
+      <h2>تقييم الحرفي</h2>
+      <button class="icon-btn" type="button" data-action="closeRatingModal" aria-label="إغلاق">${icon("close")}</button>
+    </div>
+    <div class="modal-body rating-body">
+      <p class="muted">اختر عدد النجوم من 1 إلى 5.</p>
+      <div class="rating-stars" dir="ltr">
+        ${[1, 2, 3, 4, 5].map(value => `<button class="rating-star ${value <= current ? "active" : ""}" type="button" data-action="setRating" data-id="${esc(docId)}" data-value="${value}" aria-label="${value} نجوم">★</button>`).join("")}
+      </div>
+      <p class="muted small">${current ? `${current} من 5` : "لم يتم التقييم بعد"}</p>
+    </div>
+  </div>`;
+  document.body.appendChild(div);
+  div.addEventListener("click", (event) => {
+    if (event.target === div) div.remove();
+  });
+}
+
+function rateUser(docId) {
+  const user = findUserByDocId(docId);
+  if (!user) return fail("الحساب غير موجود.");
+  const current = Math.max(0, Math.min(5, parseInt(user.rating, 10) || 0));
+  renderRatingModal(docId, current);
+  return true;
+}
+
+async function setRating(docId, value) {
+  if (state.busy) return false;
+  const user = findUserByDocId(docId);
+  if (!user) return fail("الحساب غير موجود.");
+  const rating = Math.min(5, Math.max(1, parseInt(value, 10) || 0));
   state.busy = true;
-  const user = state.users.find(item => item.docId === docId);
-  if (!user) { state.busy = false; return fail("الحساب غير موجود."); }
   try {
-    const update = {
-      verified: approved,
-      verificationStatus: approved ? "verified" : "rejected",
-      updatedAt: serverTimestamp()
-    };
-    if (!approved) update.accreditationLevel = "";
-    await updateDoc(doc(db, USERS_COLLECTION, docId), update);
-    user.verified = approved;
-    user.verificationStatus = approved ? "verified" : "rejected";
-    if (!approved) user.accreditationLevel = "";
-    toast(approved ? "تم توثيق الحساب." : "تم رفض التوثيق.");
+    await fb.updateDoc(fb.doc(db, USERS_COLLECTION, docId), {
+      rating,
+      updatedAt: fb.serverTimestamp()
+    });
+    user.rating = rating;
     if (state.modalUser?.docId === docId) state.modalUser = { ...user };
-    renderModal();
+    document.getElementById("rating-modal")?.remove();
+    toast(`تم تقييم ${displayName(user)} بـ ${rating} من 5.`);
     render();
-    state.busy = false;
     return true;
   } catch (error) {
+    return showError("تعذر تحديث التقييم.", error);
+  } finally {
     state.busy = false;
-    return showError("تعذر تحديث التوثيق في Firebase.", error);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Verification, media and moderation
+   -------------------------------------------------------------------------- */
+async function setVerification(docId, approved) {
+  if (state.busy) return false;
+  const user = findUserByDocId(docId);
+  if (!user) return fail("الحساب غير موجود.");
+  state.busy = true;
+  try {
+    const updates = {
+      verified: approved,
+      verificationStatus: approved ? "verified" : "rejected",
+      updatedAt: fb.serverTimestamp()
+    };
+    if (!approved) updates.accreditationLevel = "";
+    await fb.updateDoc(fb.doc(db, USERS_COLLECTION, docId), updates);
+    user.verified = approved;
+    user.verificationStatus = updates.verificationStatus;
+    if (!approved) user.accreditationLevel = "";
+    if (state.modalUser?.docId === docId) state.modalUser = { ...user };
+    toast(approved ? "تم توثيق الحساب." : "تم رفض التوثيق.");
+    render();
+    return true;
+  } catch (error) {
+    return showError(approved ? "تعذر توثيق الحساب." : "تعذر رفض التوثيق.", error);
+  } finally {
+    state.busy = false;
+  }
+}
+
+function mediaInput(className, docId) {
+  return Array.from(document.querySelectorAll(`.${className}`)).find(input => input.dataset.id === docId) || null;
+}
+
+async function setPhoto(docId, photoURL) {
+  if (state.busy) return false;
+  const user = findUserByDocId(docId);
+  if (!user) return fail("الحساب غير موجود.");
+  const normalized = photoURL ? safeImageUrl(photoURL) : "";
+  if (photoURL && !normalized) return fail("رابط الصورة غير صالح. استعمل رابطاً يبدأ بـ http أو https.");
+
+  state.busy = true;
+  try {
+    await fb.updateDoc(fb.doc(db, USERS_COLLECTION, docId), {
+      photoURL: normalized,
+      updatedAt: fb.serverTimestamp()
+    });
+    user.photoURL = normalized;
+    if (state.modalUser?.docId === docId) state.modalUser = { ...user };
+    toast(normalized ? `تم حفظ صورة ${displayName(user)}.` : `تمت إزالة صورة ${displayName(user)}.`);
+    render();
+    return true;
+  } catch (error) {
+    return showError("تعذر حفظ الصورة.", error);
+  } finally {
+    state.busy = false;
+  }
+}
+
+async function addWorkPhoto(docId, url) {
+  if (state.busy) return false;
+  const user = findUserByDocId(docId);
+  if (!user) return fail("الحساب غير موجود.");
+  const normalized = safeImageUrl(url);
+  if (!normalized) return fail("رابط صورة العمل غير صالح. استعمل رابطاً يبدأ بـ http أو https.");
+  const current = Array.isArray(user.workPhotos) ? user.workPhotos : [];
+  if (current.length >= 50) return fail("تم بلوغ الحد الأقصى لصور الأعمال.");
+  if (current.includes(normalized)) return fail("هذه الصورة مضافة بالفعل.");
+
+  state.busy = true;
+  try {
+    const workPhotos = [...current, normalized];
+    await fb.updateDoc(fb.doc(db, USERS_COLLECTION, docId), {
+      workPhotos,
+      updatedAt: fb.serverTimestamp()
+    });
+    user.workPhotos = workPhotos;
+    if (state.modalUser?.docId === docId) state.modalUser = { ...user };
+    toast(`تمت إضافة صورة عمل لـ ${displayName(user)}.`);
+    render();
+    return true;
+  } catch (error) {
+    return showError("تعذر إضافة صورة العمل.", error);
+  } finally {
+    state.busy = false;
+  }
+}
+
+async function removeWorkPhoto(docId, index) {
+  if (state.busy) return false;
+  const user = findUserByDocId(docId);
+  if (!user) return fail("الحساب غير موجود.");
+  const current = Array.isArray(user.workPhotos) ? user.workPhotos : [];
+  const position = parseInt(index, 10);
+  if (!Number.isInteger(position) || position < 0 || position >= current.length) {
+    return fail("الصورة غير موجودة.");
+  }
+  state.busy = true;
+  try {
+    const workPhotos = current.filter((_, itemIndex) => itemIndex !== position);
+    await fb.updateDoc(fb.doc(db, USERS_COLLECTION, docId), {
+      workPhotos,
+      updatedAt: fb.serverTimestamp()
+    });
+    user.workPhotos = workPhotos;
+    if (state.modalUser?.docId === docId) state.modalUser = { ...user };
+    toast(`تم حذف صورة عمل من ${displayName(user)}.`);
+    render();
+    return true;
+  } catch (error) {
+    return showError("تعذر حذف صورة العمل.", error);
+  } finally {
+    state.busy = false;
   }
 }
 
 async function removeUser(docId) {
-  if (state.busy) return;
-  const user = state.users.find(item => item.docId === docId);
+  if (state.busy) return false;
+  const user = findUserByDocId(docId);
   if (!user) return fail("الحساب غير موجود.");
-  const reason = prompt("سبب الحظر:", "مخالفة قواعد المنصة");
-  if (!reason) return false;
+  if (user.status === "blocked") return fail("الحساب محظور بالفعل.");
+
+  const reason = window.prompt("سبب الحظر:", "مخالفة قواعد المنصة");
+  if (reason === null) return false;
+  const cleanReason = String(reason).trim().slice(0, 500);
+  if (cleanReason.length < 3) return fail("يرجى إدخال سبب واضح للحظر.");
+
   state.busy = true;
   try {
-    await addDoc(collection(db, BLACKLIST_COLLECTION), {
-      ...withoutDocId(user),
-      reason,
-      blacklistedAt: new Date().toISOString(),
-      serverBlacklistedAt: serverTimestamp()
+    const blacklistedAt = new Date().toISOString();
+    const batch = fb.writeBatch(db);
+    batch.update(fb.doc(db, USERS_COLLECTION, docId), {
+      status: "blocked",
+      reason: cleanReason,
+      blacklistedAt,
+      serverBlacklistedAt: fb.serverTimestamp(),
+      updatedAt: fb.serverTimestamp()
     });
-    await deleteDoc(doc(db, USERS_COLLECTION, docId));
-    toast("تم حظر الحساب ونقله إلى القائمة السوداء.");
-    if (state.modalUser?.docId === docId) state.modalUser = null;
+
+    const blacklistRef = user.uid
+      ? fb.doc(db, BLACKLIST_COLLECTION, user.uid)
+      : fb.doc(fb.collection(db, BLACKLIST_COLLECTION));
+    batch.set(blacklistRef, {
+      uid: user.uid || null,
+      id: user.id || docId,
+      proDocId: user.docId || docId,
+      role: user.role || "pro",
+      username: user.username || "",
+      fullName: user.fullName || "",
+      phone: user.phone || "",
+      whatsapp: user.whatsapp || "",
+      city: user.city || "",
+      job: user.job || "",
+      address: user.address || "",
+      photoURL: user.photoURL || "",
+      workPhotos: user.workPhotos || [],
+      rating: user.rating || "",
+      hasDiploma: Boolean(user.hasDiploma),
+      verificationStatus: user.verificationStatus || "none",
+      verified: Boolean(user.verified),
+      createdAt: user.createdAt || "",
+      reason: cleanReason,
+      blacklistedAt,
+      serverBlacklistedAt: fb.serverTimestamp(),
+      blockedBy: state.admin?.uid || ""
+    });
+    await batch.commit();
+
+    // The profile is intentionally kept (status = blocked). Keeping it means
+    // user data is preserved and a blocked account cannot re-create a profile.
+    user.status = "blocked";
+    user.reason = cleanReason;
+    user.blacklistedAt = blacklistedAt;
+    state.modalUser = null;
+    toast("تم إيقاف الحساب وإضافته إلى قائمة الحظر دون حذف بياناته.");
     await loadData();
-    state.busy = false;
     return true;
   } catch (error) {
-    state.busy = false;
     return showError("تعذر حظر الحساب.", error);
+  } finally {
+    state.busy = false;
   }
 }
 
-async function restoreUser(docId) {
-  if (state.busy) return;
-  const item = state.blacklist.find(row => row.docId === docId);
-  if (!item) return fail("الحساب غير موجود في القائمة السوداء.");
+async function restoreUser(blacklistDocId) {
+  if (state.busy) return false;
+  const entry = state.blacklist.find(item => item.docId === blacklistDocId);
+  if (!entry) return fail("الحساب غير موجود في قائمة الحظر.");
+
+  const existingUser = state.users.find(user =>
+    (entry.uid && (user.uid === entry.uid || user.docId === entry.uid)) ||
+    user.docId === entry.proDocId ||
+    user.docId === entry.docId
+  ) || null;
+
   state.busy = true;
   try {
-    const restored = {
-      ...withoutDocId(item),
-      status: "active",
-      restoredAt: new Date().toISOString(),
-      updatedAt: serverTimestamp()
-    };
-    delete restored.reason;
-    delete restored.blacklistedAt;
-    delete restored.serverBlacklistedAt;
-    await addDoc(collection(db, USERS_COLLECTION), restored);
-    await deleteDoc(doc(db, BLACKLIST_COLLECTION, docId));
-    toast("تم استرجاع الحساب.");
+    const batch = fb.writeBatch(db);
+    if (existingUser) {
+      batch.update(fb.doc(db, USERS_COLLECTION, existingUser.docId), {
+        status: "active",
+        reason: fb.deleteField(),
+        blacklistedAt: fb.deleteField(),
+        serverBlacklistedAt: fb.deleteField(),
+        updatedAt: fb.serverTimestamp()
+      });
+    } else {
+      const profile = {
+        uid: entry.uid || "",
+        id: entry.id || "",
+        role: entry.role || "pro",
+        username: entry.username || "",
+        usernameLower: String(entry.username || "").trim().toLowerCase(),
+        fullName: entry.fullName || "",
+        phone: entry.phone || "",
+        whatsapp: entry.whatsapp || "",
+        city: entry.city || "",
+        job: entry.job || "",
+        address: entry.address || "",
+        photoURL: entry.photoURL || "",
+        workPhotos: entry.workPhotos || [],
+        rating: entry.rating || "جديد",
+        hasDiploma: Boolean(entry.hasDiploma),
+        verificationStatus: entry.verificationStatus || "none",
+        verified: Boolean(entry.verified),
+        createdAt: entry.createdAt || new Date().toISOString(),
+        status: "active",
+        restoredAt: new Date().toISOString(),
+        updatedAt: fb.serverTimestamp()
+      };
+      const targetRef = entry.uid
+        ? fb.doc(db, USERS_COLLECTION, entry.uid)
+        : fb.doc(fb.collection(db, USERS_COLLECTION));
+      batch.set(targetRef, profile);
+    }
+    batch.delete(fb.doc(db, BLACKLIST_COLLECTION, blacklistDocId));
+    await batch.commit();
+
+    state.modalUser = null;
+    toast("تم استرجاع الحساب مع الحفاظ على بياناته.");
     await loadData();
-    state.busy = false;
     return true;
   } catch (error) {
-    state.busy = false;
     return showError("تعذر استرجاع الحساب.", error);
+  } finally {
+    state.busy = false;
   }
 }
 
-function getStats() {
-  return {
-    total: state.users.length,
-    pending: state.users.filter(u => u.verificationStatus === "pending").length,
-    verified: state.users.filter(u => u.verified).length,
-    blocked: state.blacklist.length
-  };
-}
-
-function statusBadge(user) {
-  if (user.verified) return `<span class="badge" title="معتمد">معتمد</span>`;
-  if (user.verificationStatus === "pending") return `<span class="badge warn" title="بانتظار المراجعة">قيد المراجعة</span>`;
-  if (user.verificationStatus === "rejected") return `<span class="badge danger" title="مرفوض">مرفوض</span>`;
-  if (user.status === "blocked") return `<span class="badge danger">محظور</span>`;
-  return `<span class="badge warn">تقليدي</span>`;
-}
-
-function normalizeUser(user) {
-  return {
-    ...user,
-    username: user.username || "",
-    usernameLower: user.usernameLower || String(user.username || "").trim().toLowerCase(),
-    fullName: user.fullName || user.name || "",
-    status: user.status || "active",
-    verified: Boolean(user.verified),
-    hasDiploma: Boolean(user.hasDiploma),
-    verificationStatus: user.verificationStatus || (user.verified ? "verified" : user.hasDiploma ? "pending" : "none"),
-    photoURL: user.photoURL || "",
-    workPhotos: Array.isArray(user.workPhotos) ? user.workPhotos : []
-  };
-}
-
-function withoutDocId(item) {
-  const copy = { ...item };
-  delete copy.docId;
-  return copy;
-}
-
-function sortNewest(a, b) {
-  return new Date(b.createdAt || 0) - new Date(a.createdAt || 0);
-}
-
-function displayName(user) {
-  return user?.fullName || user?.username || "حرفي";
-}
-
-function formatDate(value) {
-  if (!value) return "";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString("ar-MA");
-}
-
-function isAdminSessionValid() {
-  const session = load("mallem_admin_session", null);
-  if (!session?.ok) return false;
-  const elapsed = Date.now() - (session.at || 0);
-  return elapsed < 86400000; // 24 hours
-}
-
-function firebaseMessage(error) {
-  const code = error?.code || "";
-  const details = error?.message || String(error || "");
-  if (code === "permission-denied") return `Firebase رفض العملية بسبب الصلاحيات (permission-denied). تأكد من أن قواعد Firestore تسمح بقراءة/كتابة المجموعات للمستخدمين الموثقين، أو أن حساب المدير مضاف في Firebase Auth. التفاصيل: ${details}`;
-  if (code === "unavailable") return `Firebase غير متاح حاليا أو الاتصال ضعيف. التفاصيل: ${details}`;
-  if (code === "failed-precondition") return `Firebase يحتاج index أو شرط غير مكتمل. التفاصيل: ${details}`;
-  if (code === "auth/user-not-found") return "حساب المدير غير موجود. تأكد من إنشائه في Firebase Auth Console.";
-  if (code === "auth/wrong-password") return "كلمة المرور غير صحيحة.";
-  if (code === "auth/invalid-credential") return "البريد الإلكتروني أو كلمة المرور غير صحيحة.";
-  if (code === "auth/too-many-requests") return "تم حظر الوصول مؤقتاً بسبب محاولات متكررة. حاول لاحقاً.";
-  return `${details}${code ? ` (${code})` : ""}`;
-}
-
-function showError(prefix, error) {
-  console.error(prefix, error);
-  toast(`${prefix} ${firebaseMessage(error)}`);
-  return false;
-}
-
-function fail(message) {
-  toast(message);
-  return false;
-}
-
-function toast(message) {
-  toastEl.textContent = message;
-  toastEl.classList.add("show");
-  clearTimeout(toastEl.timer);
-  toastEl.timer = setTimeout(() => toastEl.classList.remove("show"), 6500);
-}
-
-function escapeHtml(value) {
-  return String(value ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-function esc(value) {
-  return escapeHtml(value);
-}
-
-function load(key, fallback) {
-  try {
-    const raw = localStorage.getItem(key);
-    return raw ? JSON.parse(raw) : fallback;
-  } catch (error) {
-    console.error(`Could not read ${key}.`, error);
-    return fallback;
-  }
-}
-
-function save(key, value) {
-  localStorage.setItem(key, JSON.stringify(value));
-}
-
-function remove(key) {
-  localStorage.removeItem(key);
-}
-
-async function hashPassword(password) {
-  const enc = new TextEncoder().encode(password);
-  const buf = await crypto.subtle.digest("SHA-256", enc);
-  return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, "0")).join("");
-}
-
-async function getAdminCreds() {
-  if (!(await initFirebase())) return null;
-  try {
-    const snap = await getDoc(doc(db, ADMIN_COLLECTION, ADMIN_DOC_ID));
-    return snap.exists() ? snap.data() : null;
-  } catch {
-    return null;
-  }
-}
-
-async function saveAdminCreds(username, passwordHash) {
-  if (!(await initFirebase())) return false;
-  try {
-    await setDoc(doc(db, ADMIN_COLLECTION, ADMIN_DOC_ID), {
-      username,
-      passwordHash,
-      updatedAt: serverTimestamp()
-    });
-    return true;
-  } catch (error) {
+/* --------------------------------------------------------------------------
+   Legacy request repair (adds fields only)
+   -------------------------------------------------------------------------- */
+async function repairRequests() {
+  if (state.busy || !state.authed) return false;
+  if (!window.confirm("سيتم فحص الطلبات وإضافة معرفات Firebase الناقصة فقط. لن يتم حذف أي طلب أو حساب. هل تريد المتابعة؟")) {
     return false;
   }
+
+  state.busy = true;
+  state.maintenance = null;
+  render();
+  try {
+    const [usersSnapshot, requestsSnapshot] = await Promise.all([
+      fb.getDocs(fb.collection(db, USERS_COLLECTION)),
+      fb.getDocs(fb.collection(db, REQUESTS_COLLECTION))
+    ]);
+
+    const accounts = usersSnapshot.docs
+      .map(item => normalizeUser({ ...item.data(), docId: item.id, id: item.data().id || item.id }))
+      .filter(Boolean);
+    const byUid = new Map();
+    const byDocId = new Map();
+    const byId = new Map();
+    for (const account of accounts) {
+      if (account.uid) byUid.set(account.uid, account);
+      byDocId.set(account.docId, account);
+      if (account.id) byId.set(account.id, account);
+    }
+
+    const report = {
+      total: requestsSnapshot.size,
+      updated: 0,
+      linkedPros: 0,
+      linkedClients: 0,
+      alreadySecure: 0,
+      unlinkedPros: 0,
+      unlinkedClients: 0,
+      failed: 0
+    };
+
+    for (const requestDoc of requestsSnapshot.docs) {
+      const data = requestDoc.data();
+      let updates = {};
+      try {
+        const pro =
+          (data.proUid && byUid.get(data.proUid)) ||
+          (data.proDocId && byDocId.get(data.proDocId)) ||
+          (data.proId && byId.get(data.proId)) ||
+          null;
+        const linkedPro = pro && pro.role === "pro" && pro.uid ? pro : null;
+        if (linkedPro) {
+          report.linkedPros += 1;
+          if (!data.proUid) updates.proUid = linkedPro.uid;
+          if (!data.proDocId) updates.proDocId = linkedPro.docId;
+        } else {
+          report.unlinkedPros += 1;
+        }
+
+        const client =
+          (data.clientUid && byUid.get(data.clientUid)) ||
+          (data.clientId && byId.get(data.clientId)) ||
+          (data.clientId && byUid.get(data.clientId)) ||
+          (data.clientId && byDocId.get(data.clientId)) ||
+          null;
+        if (client && client.uid) {
+          report.linkedClients += 1;
+          if (!data.clientUid) updates.clientUid = client.uid;
+          if (!data.clientId) updates.clientId = client.id || client.uid;
+        } else {
+          report.unlinkedClients += 1;
+        }
+
+        if (data.proUid && data.proDocId && data.clientUid) {
+          report.alreadySecure += 1;
+        }
+
+        if (Object.keys(updates).length) {
+          await fb.updateDoc(fb.doc(db, REQUESTS_COLLECTION, requestDoc.id), updates);
+          report.updated += 1;
+        }
+      } catch (error) {
+        report.failed += 1;
+        console.error(`Could not repair request ${requestDoc.id}.`, error);
+      }
+    }
+
+    state.maintenance = report;
+    toast(`اكتمل الفحص: تم تحديث ${report.updated} طلباً من أصل ${report.total}.`);
+    render();
+    return true;
+  } catch (error) {
+    return showError("تعذر قراءة الطلبات لتنفيذ الصيانة.", error);
+  } finally {
+    state.busy = false;
+    render();
+  }
 }
+
+/* --------------------------------------------------------------------------
+   Administrator login settings
+   -------------------------------------------------------------------------- */
+async function saveSettings() {
+  if (state.busy) return false;
+  const form = document.querySelector("#admin-settings-form");
+  if (!form) return false;
+
+  const newLogin = form.querySelector("input[name='newLogin']")?.value.trim() || "";
+  const currentPassword = form.querySelector("input[name='currentPassword']")?.value || "";
+  const newPassword = form.querySelector("input[name='newPassword']")?.value || "";
+  const confirmPassword = form.querySelector("input[name='confirmPassword']")?.value || "";
+  const currentEmail = auth?.currentUser?.email || "";
+
+  if (!newLogin || !currentPassword) return fail("أدخل البريد الجديد وكلمة المرور الحالية.");
+  if (newPassword) {
+    if (newPassword.length < 8) return fail("كلمة المرور الجديدة يجب أن تحتوي على 8 أحرف على الأقل.");
+    if (newPassword !== confirmPassword) return fail("كلمة المرور الجديدة وتأكيدها غير متطابقين.");
+  }
+
+  const newEmail = adminEmailFromLogin(newLogin);
+  if (!newEmail) return fail("البريد الإلكتروني غير صالح.");
+  if (newEmail === currentEmail.toLowerCase() && !newPassword) {
+    return fail("لم يتم إدخال أي تغيير.");
+  }
+
+  state.busy = true;
+  render();
+  try {
+    const user = auth.currentUser;
+    if (!user) return fail("انتهت الجلسة. أعد تسجيل الدخول.");
+    const credential = authFb.EmailAuthProvider.credential(currentEmail, currentPassword);
+    await authFb.reauthenticateWithCredential(user, credential);
+    if (newEmail !== currentEmail.toLowerCase()) {
+      await authFb.updateEmail(user, newEmail);
+    }
+    if (newPassword) {
+      await authFb.updatePassword(user, newPassword);
+    }
+    state.admin = { uid: user.uid, email: user.email || newEmail };
+    toast("تم تحديث بيانات دخول المدير.");
+    render();
+    return true;
+  } catch (error) {
+    return showError("تعذر تحديث بيانات الدخول.", error);
+  } finally {
+    state.busy = false;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Events
+   -------------------------------------------------------------------------- */
+document.addEventListener("click", (event) => {
+  const actionEl = event.target.closest("[data-action]");
+
+  if (
+    window.matchMedia("(max-width: 960px)").matches &&
+    !event.target.closest("#admin-sidebar") &&
+    !event.target.closest("[data-action='toggleSidebar']")
+  ) {
+    document.getElementById("admin-sidebar")?.classList.remove("open");
+  }
+
+  if (!actionEl) return;
+  const { action, id, value } = actionEl.dataset;
+
+  const actions = {
+    logout: () => logout(),
+    showAdminLogin: () => {
+      state.setupRequired = false;
+      state.setupStateKnown = true;
+      state.authError = "";
+      render();
+    },
+    showSetup: () => {
+      state.setupRequired = true;
+      state.setupStateKnown = true;
+      state.authError = "";
+      render();
+    },
+    view: () => {
+      state.view = value;
+      state.modalUser = null;
+      document.getElementById("admin-sidebar")?.classList.remove("open");
+      render();
+    },
+    refresh: async () => {
+      if (state.busy) return false;
+      const loaded = await loadData();
+      if (loaded) toast("تم تحديث البيانات.");
+      return loaded;
+    },
+    toggleSidebar: () => {
+      document.getElementById("admin-sidebar")?.classList.toggle("open");
+    },
+    approve: () => setVerification(id, true),
+    reject: () => setVerification(id, false),
+    revoke: () => setVerification(id, false),
+    remove: () => removeUser(id),
+    restore: () => restoreUser(id),
+    showUser: () => openUserModal(id),
+    closeModal: () => {
+      state.modalUser = null;
+      render();
+    },
+    closeRatingModal: () => document.getElementById("rating-modal")?.remove(),
+    rateUser: () => rateUser(id),
+    setRating: () => setRating(id, value),
+    setPhoto: () => {
+      const input = mediaInput("photo-url-input", id);
+      return setPhoto(id, input?.value.trim() || "");
+    },
+    removePhoto: () => setPhoto(id, ""),
+    addWorkPhoto: () => {
+      const input = mediaInput("workphoto-input", id);
+      return addWorkPhoto(id, input?.value.trim() || "");
+    },
+    removeWorkPhoto: () => removeWorkPhoto(id, value),
+    repairRequests: () => repairRequests()
+  };
+
+  if (!actions[action]) return;
+  const result = actions[action]();
+  if (result?.catch) result.catch(error => showError("تعذر تنفيذ العملية.", error));
+});
+
+document.addEventListener("input", (event) => {
+  if (event.target.name === "search" && state.authed) {
+    state.search = event.target.value;
+    renderUsersTable();
+  }
+});
+
+document.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const form = event.target;
+  if (!form?.id) return;
+  if (form.id === "admin-login") {
+    login();
+    return;
+  }
+  if (form.id === "admin-settings-form") {
+    saveSettings();
+  }
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  document.getElementById("rating-modal")?.remove();
+  document.getElementById("admin-sidebar")?.classList.remove("open");
+  if (state.modalUser) {
+    state.modalUser = null;
+    render();
+  }
+});
+
+init();

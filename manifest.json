@@ -1,26 +1,21 @@
 {
-  "background_color": "#ffffff",
-  "description": "منصة معلم تربط بين الحرفيين والزبناء في مدن المغرب.",
-  "dir": "ltr",
+  "name": "منصة معلم - Mallem",
+  "short_name": "معلم",
+  "description": "منصة مغربية تربط الزبناء بالحرفيين الموثوقين في مختلف المدن.",
+  "lang": "ar",
+  "dir": "rtl",
+  "start_url": "./main.html",
+  "scope": "./",
   "display": "standalone",
-  "name": "Mallem",
-  "orientation": "any",
-  "scope": "/",
-  "short_name": "Mallem",
-  "start_url": "/",
-  "theme_color": "#ffffff",
+  "orientation": "portrait-primary",
+  "background_color": "#F6F3EC",
+  "theme_color": "#126B70",
   "icons": [
     {
-      "src": "https://amine-almadini.github.io/Mallem/icon.png",
+      "src": "./icon.png",
+      "sizes": "1043x1024",
       "type": "image/png",
-      "isSquare": false,
-      "isPng": true,
-      "isWebp": false,
-      "isJpg": false,
-      "width": 0,
-      "is512x512": false,
-      "is256x256": false,
-      "is192x192": false
+      "purpose": "any"
     }
   ]
 }

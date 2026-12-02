@@ -1,9 +1,233 @@
 rules_version = '2';
+
+// Maallem Firestore security rules.
+//
+// Roles:
+//   - Unauthenticated visitors: no data access.
+//   - Customers / artisans: Firebase Auth users with a `users/{uid}` profile.
+//   - Administrators: Firebase Auth users that either have the custom claim
+//     `admin == true` or have a document in the `admins` collection whose ID is
+//     their Firebase Auth UID.
+//
+// The `admins` collection is intentionally read-only from clients. Provision
+// administrators from the Firebase Console or with the Admin SDK only.
+// See SECURITY-DEPLOYMENT.md for the one-time migration steps.
+
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Allow read/write for any authenticated user (anonymous, email/password)
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function currentUid() {
+      return request.auth.uid;
+    }
+
+    function isAdmin() {
+      return signedIn() && (
+        request.auth.token.admin == true ||
+        exists(/databases/$(database)/documents/admins/$(currentUid()))
+      );
+    }
+
+    function changedKeys() {
+      return request.resource.data.diff(resource.data).affectedKeys();
+    }
+
+    function ownsUserDoc() {
+      return signedIn() && resource.data.uid == currentUid();
+    }
+
+    function hasActiveProfile() {
+      return signedIn() &&
+        exists(/databases/$(database)/documents/users/$(currentUid())) &&
+        get(/databases/$(database)/documents/users/$(currentUid())).data.status == 'active';
+    }
+
+    function notBlacklisted() {
+      return !exists(/databases/$(database)/documents/blacklist/$(currentUid()));
+    }
+
+    // ---------------------------------------------------------------------
+    // Administrators
+    // ---------------------------------------------------------------------
+    match /admins/{adminId} {
+      // A signed-in user may check whether their own UID is provisioned.
+      // Listing administrators and all writes are restricted to admins/console.
+      allow get: if signedIn() && (adminId == currentUid() || isAdmin());
+      allow list: if isAdmin();
+      allow write: if false;
+    }
+
+    // ---------------------------------------------------------------------
+    // Public administrator setup marker
+    // ---------------------------------------------------------------------
+    // This document contains no credentials and grants no privileges. It only
+    // lets the login page know whether first-run instructions should be shown.
+    // Any signed-in administrator may create/update it after provisioning;
+    // normal users can only read the non-sensitive marker.
+    match /adminConfig/adminSetup {
+      allow get: if true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------------------
+    // Users (customers and artisans)
+    // ---------------------------------------------------------------------
+    match /users/{userId} {
+      // Public artisan profiles are listable by signed-in users (the app needs
+      // the directory). Customers can only read their own profile.
+      allow get: if isAdmin() || ownsUserDoc() ||
+        (signedIn() && resource.data.role == 'pro');
+
+      allow list: if isAdmin() || (signedIn() && (
+        resource.data.role == 'pro' ||
+        resource.data.uid == currentUid()
+      ));
+
+      // New profiles use the Firebase Auth UID as document ID. The username
+      // must match the synthetic Auth email (username@mallem.com), which
+      // prevents users from registering a profile that impersonates someone
+      // else. Privileged fields cannot be set at creation time.
+      allow create: if isAdmin() || (
+        signedIn() &&
+        notBlacklisted() &&
+        userId == currentUid() &&
+        request.resource.data.uid == currentUid() &&
+        request.resource.data.role in ['pro', 'client'] &&
+        request.resource.data.status == 'active' &&
+        request.resource.data.verified == false &&
+        request.resource.data.verificationStatus in ['none', 'pending'] &&
+        request.resource.data.hasDiploma is bool &&
+        request.resource.data.usernameLower is string &&
+        request.resource.data.usernameLower.size() >= 3 &&
+        request.resource.data.usernameLower.size() <= 32 &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == request.resource.data.usernameLower + '@mallem.com' &&
+        request.resource.data.keys().hasOnly([
+          'id', 'uid', 'role', 'username', 'usernameLower', 'fullName',
+          'phone', 'whatsapp', 'city', 'job', 'address', 'rating',
+          'hasDiploma', 'verificationStatus', 'verified', 'status',
+          'photoURL', 'workPhotos', 'createdAt', 'serverCreatedAt', 'updatedAt'
+        ])
+      );
+
+      // Owners may edit only their public profile fields. Role, UID,
+      // verification, rating, status and administrator-managed media stay
+      // immutable for the owner. Administrators can update everything.
+      allow update: if isAdmin() || (
+        ownsUserDoc() &&
+        resource.data.status == 'active' &&
+        request.resource.data.uid == resource.data.uid &&
+        request.resource.data.role == resource.data.role &&
+        request.resource.data.status == resource.data.status &&
+        request.resource.data.verified == resource.data.verified &&
+        request.resource.data.verificationStatus == resource.data.verificationStatus &&
+        changedKeys().hasOnly([
+          'fullName', 'phone', 'whatsapp', 'city', 'job', 'address', 'updatedAt'
+        ]) &&
+        request.resource.data.fullName is string &&
+        request.resource.data.fullName.size() > 0 &&
+        request.resource.data.fullName.size() <= 80 &&
+        request.resource.data.phone is string &&
+        request.resource.data.phone.size() <= 24 &&
+        request.resource.data.city is string &&
+        request.resource.data.city.size() <= 80
+      );
+
+      allow delete: if isAdmin() || ownsUserDoc();
+    }
+
+    // ---------------------------------------------------------------------
+    // Service requests
+    // ---------------------------------------------------------------------
+    match /requests/{requestId} {
+      function isParticipant() {
+        return signedIn() && (
+          resource.data.clientUid == currentUid() ||
+          resource.data.proUid == currentUid()
+        );
+      }
+
+      // Request ownership is proven by the UID fields written at creation (or
+      // added by the administrator repair tool). Legacy artisan profiles keep
+      // auto-generated document IDs, so this check does not require the user
+      // profile to live at `users/{uid}`. A direct blacklist document blocks
+      // access even if the account still holds a valid Auth session.
+      allow get: if isAdmin() || (signedIn() && notBlacklisted() && isParticipant());
+
+      allow list: if isAdmin() || (signedIn() && notBlacklisted() && (
+        resource.data.clientUid == currentUid() ||
+        resource.data.proUid == currentUid()
+      ));
+
+      // A request can only be created by its authenticated client, and it must
+      // point to a real artisan profile owned by the declared `proUid`.
+      allow create: if hasActiveProfile() &&
+        request.resource.data.clientUid == currentUid() &&
+        request.resource.data.proUid is string &&
+        request.resource.data.proDocId is string &&
+        request.resource.data.proId is string &&
+        request.resource.data.clientName is string &&
+        request.resource.data.clientName.size() <= 80 &&
+        request.resource.data.clientPhone is string &&
+        request.resource.data.clientPhone.size() <= 24 &&
+        request.resource.data.job is string &&
+        request.resource.data.city is string &&
+        exists(/databases/$(database)/documents/users/$(request.resource.data.proDocId)) &&
+        get(/databases/$(database)/documents/users/$(request.resource.data.proDocId)).data.uid == request.resource.data.proUid &&
+        get(/databases/$(database)/documents/users/$(request.resource.data.proDocId)).data.role == 'pro' &&
+        get(/databases/$(database)/documents/users/$(request.resource.data.proDocId)).data.id == request.resource.data.proId &&
+        request.resource.data.keys().hasOnly([
+          'id', 'proId', 'proUid', 'proDocId', 'clientId', 'clientUid',
+          'clientName', 'clientPhone', 'city', 'job', 'createdAt',
+          'serverCreatedAt'
+        ]);
+
+      // The artisan can add a private note to a request. No other client-side
+      // field may be changed. Administrators can run the legacy-data repair.
+      allow update: if isAdmin() || (
+        signedIn() &&
+        notBlacklisted() &&
+        resource.data.proUid == currentUid() &&
+        changedKeys().hasOnly(['note', 'updatedAt']) &&
+        request.resource.data.note is string &&
+        request.resource.data.note.size() <= 2000
+      );
+
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------------------
+    // Blacklist
+    // ---------------------------------------------------------------------
+    match /blacklist/{entryId} {
+      // Blocked users may read their own entry to see the reason. Everyone
+      // else needs administrator access.
+      allow get: if isAdmin() || (
+        signedIn() && (resource.data.uid == currentUid() || entryId == currentUid())
+      );
+
+      allow list: if isAdmin() || (
+        signedIn() && resource.data.uid == currentUid()
+      );
+
+      allow write: if isAdmin();
+    }
+
+    // ---------------------------------------------------------------------
+    // Legacy administrator credentials
+    // ---------------------------------------------------------------------
+    // The old client-side username/password document is never served again.
+    // Delete it from the Firebase Console after the Auth migration.
+    match /Admin/{documentId} {
+      allow read, write: if false;
+    }
+
+    // Explicit deny for any collection not covered above.
     match /{document=**} {
-      allow read, write: if request.auth != null;
+      allow read, write: if false;
     }
   }
 }
