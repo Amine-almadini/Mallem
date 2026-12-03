@@ -150,12 +150,21 @@ service cloud.firestore {
         );
       }
 
-      function clientProfile() {
-        return get(/databases/$(database)/documents/users/$(currentUid())).data;
+      // One profile read each, reused for all identity comparisons.
+      function clientProfileIsValid() {
+        let profile = get(/databases/$(database)/documents/users/$(currentUid())).data;
+        return profile.status == 'active' &&
+          request.resource.data.clientId == profile.id &&
+          request.resource.data.clientName == profile.fullName &&
+          request.resource.data.clientPhone == profile.phone;
       }
 
-      function targetProProfile() {
-        return get(/databases/$(database)/documents/users/$(request.resource.data.proDocId)).data;
+      function targetProIsValid() {
+        let profile = get(/databases/$(database)/documents/users/$(request.resource.data.proDocId)).data;
+        return profile.uid == request.resource.data.proUid &&
+          profile.role == 'pro' &&
+          profile.status == 'active' &&
+          profile.id == request.resource.data.proId;
       }
 
       function targetProBlacklisted() {
@@ -178,11 +187,8 @@ service cloud.firestore {
       // attempt to add them is rejected by hasOnly().
       allow create: if signedIn() &&
         notBlacklisted() &&
-        clientProfile().status == 'active' &&
+        clientProfileIsValid() &&
         request.resource.data.clientUid == currentUid() &&
-        request.resource.data.clientId == clientProfile().id &&
-        request.resource.data.clientName == clientProfile().fullName &&
-        request.resource.data.clientPhone == clientProfile().phone &&
         request.resource.data.proDocId is string &&
         request.resource.data.proDocId.size() > 0 &&
         request.resource.data.proDocId.size() <= 128 &&
@@ -192,10 +198,7 @@ service cloud.firestore {
         request.resource.data.proId is string &&
         request.resource.data.proId.size() > 0 &&
         request.resource.data.proId.size() <= 128 &&
-        targetProProfile().uid == request.resource.data.proUid &&
-        targetProProfile().role == 'pro' &&
-        targetProProfile().status == 'active' &&
-        targetProProfile().id == request.resource.data.proId &&
+        targetProIsValid() &&
         !targetProBlacklisted() &&
         request.resource.data.id is string &&
         request.resource.data.id.size() > 0 &&
