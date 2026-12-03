@@ -150,11 +150,20 @@ service cloud.firestore {
         );
       }
 
-      // Request ownership is proven by the UID fields written at creation (or
-      // added by the administrator repair tool). Legacy artisan profiles keep
-      // auto-generated document IDs, so this check does not require the user
-      // profile to live at `users/{uid}`. A direct blacklist document blocks
-      // access even if the account still holds a valid Auth session.
+      function clientProfile() {
+        return get(/databases/$(database)/documents/users/$(currentUid())).data;
+      }
+
+      function targetProProfile() {
+        return get(/databases/$(database)/documents/users/$(request.resource.data.proDocId)).data;
+      }
+
+      function targetProBlacklisted() {
+        return exists(/databases/$(database)/documents/blacklist/$(request.resource.data.proUid));
+      }
+
+      // A request is visible only to its authenticated client or artisan.
+      // A direct blacklist document blocks access even with a valid session.
       allow get: if isAdmin() || (signedIn() && notBlacklisted() && isParticipant());
 
       allow list: if isAdmin() || (signedIn() && notBlacklisted() && (
@@ -162,23 +171,47 @@ service cloud.firestore {
         resource.data.proUid == currentUid()
       ));
 
-      // A request can only be created by its authenticated client, and it must
-      // point to a real artisan profile owned by the declared `proUid`.
-      allow create: if hasActiveProfile() &&
+      // A request is created by the authenticated user for their own profile.
+      // The identity fields are checked against the two user documents, and
+      // the target must be an existing, active, non-blacklisted artisan.
+      // status/rating are intentionally absent from the request schema; any
+      // attempt to add them is rejected by hasOnly().
+      allow create: if signedIn() &&
+        notBlacklisted() &&
+        clientProfile().status == 'active' &&
         request.resource.data.clientUid == currentUid() &&
-        request.resource.data.proUid is string &&
+        request.resource.data.clientId == clientProfile().id &&
+        request.resource.data.clientName == clientProfile().fullName &&
+        request.resource.data.clientPhone == clientProfile().phone &&
         request.resource.data.proDocId is string &&
+        request.resource.data.proDocId.size() > 0 &&
+        request.resource.data.proDocId.size() <= 128 &&
+        request.resource.data.proUid is string &&
+        request.resource.data.proUid.size() > 0 &&
+        request.resource.data.proUid.size() <= 128 &&
         request.resource.data.proId is string &&
+        request.resource.data.proId.size() > 0 &&
+        request.resource.data.proId.size() <= 128 &&
+        targetProProfile().uid == request.resource.data.proUid &&
+        targetProProfile().role == 'pro' &&
+        targetProProfile().status == 'active' &&
+        targetProProfile().id == request.resource.data.proId &&
+        !targetProBlacklisted() &&
+        request.resource.data.id is string &&
+        request.resource.data.id.size() > 0 &&
+        request.resource.data.id.size() <= 128 &&
         request.resource.data.clientName is string &&
         request.resource.data.clientName.size() <= 80 &&
         request.resource.data.clientPhone is string &&
         request.resource.data.clientPhone.size() <= 24 &&
-        request.resource.data.job is string &&
         request.resource.data.city is string &&
-        exists(/databases/$(database)/documents/users/$(request.resource.data.proDocId)) &&
-        get(/databases/$(database)/documents/users/$(request.resource.data.proDocId)).data.uid == request.resource.data.proUid &&
-        get(/databases/$(database)/documents/users/$(request.resource.data.proDocId)).data.role == 'pro' &&
-        get(/databases/$(database)/documents/users/$(request.resource.data.proDocId)).data.id == request.resource.data.proId &&
+        request.resource.data.city.size() <= 80 &&
+        request.resource.data.job is string &&
+        request.resource.data.job.size() <= 80 &&
+        request.resource.data.createdAt is string &&
+        request.resource.data.createdAt.size() > 0 &&
+        request.resource.data.createdAt.size() <= 40 &&
+        request.resource.data.serverCreatedAt == request.time &&
         request.resource.data.keys().hasOnly([
           'id', 'proId', 'proUid', 'proDocId', 'clientId', 'clientUid',
           'clientName', 'clientPhone', 'city', 'job', 'createdAt',
